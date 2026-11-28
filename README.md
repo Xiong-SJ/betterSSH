@@ -1,5 +1,7 @@
 # betterSSH
 
+[中文](README.md) | **English** → [README.en.md](README.en.md)
+
 [![Go Version](https://img.shields.io/badge/Go-1.22%2B-00ADD8?logo=go&logoColor=white)](#依赖)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS-2E7D32)](#依赖)
 [![TUI](https://img.shields.io/badge/TUI-Bubble%20Tea-7D4CDB)](https://github.com/charmbracelet/bubbletea)
