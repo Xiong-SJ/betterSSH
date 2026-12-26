@@ -10,6 +10,30 @@ import (
 	"testing"
 )
 
+func TestParseMountInfo(t *testing.T) {
+	data := `36 35 98:0 /mnt1 /mnt/with\040space rw,noatime master:1 - ext3 /dev/root rw
+37 35 98:1 / / rw,noatime - overlay overlay rw
+`
+	if !parseMountInfo(data, "/mnt/with space") {
+		t.Fatal("escaped mount point not detected")
+	}
+	if !parseMountInfo(data, "/") {
+		t.Fatal("root mount not detected")
+	}
+	if parseMountInfo(data, "/absent") {
+		t.Fatal("false positive")
+	}
+}
+
+func TestParseProcMounts(t *testing.T) {
+	data := `/dev/sda1 /mnt/with\040space ext4 rw 0 0
+proc /proc proc rw 0 0
+`
+	if !parseProcMounts(data, "/mnt/with space") {
+		t.Fatal("escaped mount point not detected")
+	}
+}
+
 type recordingRunner struct {
 	calls [][]string
 	fail  map[string]bool

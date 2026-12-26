@@ -78,7 +78,7 @@ brew install sshfs
 
 macFUSE 安装后通常需要重启，并在“系统设置 → 隐私与安全性”中允许扩展。
 
-> Windows 可编译配置管理相关代码，但 sshfs/FUSE 挂载未作为主要目标验证，推荐 Linux/macOS。
+> Windows 支持处于测试阶段，参见 [Windows 测试说明](#windows-测试说明)。
 
 ## 安装
 
@@ -101,6 +101,18 @@ go install ./cmd/betterSSH
 go build -o betterSSH ./cmd/betterSSH
 ./betterSSH help
 ```
+
+### Windows 测试说明
+
+安装 Go 1.22+ 和 Windows OpenSSH 客户端后，在项目根目录打开 PowerShell。以下命令会构建程序、列出 `%USERPROFILE%\.ssh\config` 中的主机，并使用系统 `ssh.exe` 直连。请把 `prod` 换成已有的 Host 别名。
+
+```powershell
+go build -o betterSSH.exe ./cmd/betterSSH
+.\betterSSH.exe list
+.\betterSSH.exe connect prod --no-mount
+```
+
+Windows 版的挂载路径校验已在 Wine 下通过测试，包括拒绝盘符根目录和 UNC 共享根目录。Windows 暂不支持自动挂载、挂载状态检测和卸载。原生 Windows 上的交互连接、配置写回和凭据管理器集成尚未验证。
 
 ## 快速开始
 
@@ -240,7 +252,7 @@ CLI 行为说明：
    - CLI 默认保留并打印卸载命令，`--unmount-after` 或 `auto_unmount=true` 自动卸载。
 8. 挂载失败时显示原因和提示。默认允许继续 SSH；严格模式下中止。
 
-挂载点安全检查会拒绝 `/`、用户 home 目录以及 home 的父目录，避免把重要数据遮蔽。
+挂载点安全检查会拒绝文件系统根目录（如 `/` 或 Windows 的 `C:\`）、用户主目录及其所有上级目录，避免遮蔽重要数据。
 
 ## 设置
 
@@ -327,7 +339,7 @@ betterSSH askpass "alice@example.com's password:"
 - 写回使用临时文件 + `rename` 原子替换；写失败不会破坏原文件。
 - 保存前比较磁盘内容，若被其他程序修改则返回 `ErrModified`，拒绝静默覆盖。
 - 删除 Host（同时删除对应钥匙串密码）、覆盖 Host、卸载、删除密码、保存设置均需二次确认。
-- 挂载点限制，拒绝 `/`、home 及 home 父目录。
+- 挂载点不能是文件系统根目录、用户主目录或主目录的任何上级目录。
 - SSH 和 sshfs 通过 `os/exec` 直接以 argv 调用，不经过 shell，避免注入。
 - 子进程退出码、`Ctrl+C`、终端尺寸变化都有处理。
 - `.gitignore` 默认忽略私钥、证书、`.env`、构建产物和本地缓存，降低误提交风险。
@@ -387,7 +399,7 @@ make check     # 全量检查
 - 自动填充密码在 OpenSSH < 8.4 上不可用，会回退到终端输入。
 - sshfs 挂载依赖远程 SFTP 子系统与权限；挂载 `/` 成功不代表能读取远程所有内容。权限不足时使用 `~` 或 `remote_paths` 指定目录。
 - Linux 无 Secret Service 的纯 headless 环境可能没有可用钥匙串；此时保存密码会失败，但普通 SSH 连接仍可用。
-- Windows 可编译配置管理 TUI，但 sshfs/FUSE 挂载与覆盖写回未作为主要目标验证；推荐 Linux/macOS。
+- Windows 上的 AskPass 无法交互确认主机密钥。首次连接前，请先在 PowerShell 中运行 `ssh prod`（替换为实际别名），核对指纹后再确认。
 - 终端通常无法区分 `Ctrl+M` 与 `Enter`，强制挂载请使用 `m`。
 
 ## 贡献

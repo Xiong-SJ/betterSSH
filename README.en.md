@@ -78,7 +78,7 @@ brew install sshfs
 
 After installing macFUSE you usually need to reboot and allow the extension under System Settings → Privacy & Security.
 
-> Windows can compile the config-management code, but sshfs/FUSE mounting is not a primary, verified target. Linux/macOS are recommended.
+> Windows support is experimental. See [Testing on Windows](#testing-on-windows).
 
 ## Installation
 
@@ -101,6 +101,18 @@ You can also build directly:
 go build -o betterSSH ./cmd/betterSSH
 ./betterSSH help
 ```
+
+### Testing on Windows
+
+Install Go 1.22+ and the Windows OpenSSH client, then open PowerShell in the project root. These commands build betterSSH, list hosts from `%USERPROFILE%\.ssh\config`, and connect directly using the system `ssh.exe`. Replace `prod` with an existing Host alias.
+
+```powershell
+go build -o betterSSH.exe ./cmd/betterSSH
+.\betterSSH.exe list
+.\betterSSH.exe connect prod --no-mount
+```
+
+Windows mount path validation passed under Wine, including checks that reject drive roots and UNC share roots. Automatic mounting, mount detection, and unmounting are unavailable on Windows. Interactive connections, configuration writes, and Credential Manager integration remain unverified on native Windows.
 
 ## Quick start
 
@@ -238,7 +250,7 @@ Many terminals cannot distinguish `Ctrl+M` from `Enter` (both are CR), so use th
    - The CLI keeps the mount and prints the unmount command by default, or unmounts automatically with `--unmount-after` / `auto_unmount=true`.
 8. On mount failure, the reason and hints are shown. Continuing to SSH is allowed by default; strict mode aborts.
 
-Mount-point safety checks reject `/`, the user's home directory, and the home directory's parent, preventing important data from being shadowed.
+Mount-point safety checks reject filesystem roots (such as `/` or `C:\` on Windows), the user's home directory, and all its ancestors to avoid hiding important data.
 
 ## Settings
 
@@ -325,7 +337,7 @@ If OpenSSH is older than 8.4, AskPass is unavailable, or keyring reads fail, the
 - Writes use a temp file + atomic `rename`; a failed write does not damage the original file.
 - Disk contents are compared before saving; if another program modified the file, `ErrModified` is returned and the overwrite is refused.
 - Deleting a host (along with its keyring password), overwriting a host, unmounting, deleting a password, and saving settings all require confirmation.
-- Mount-point restrictions reject `/`, home, and home's parent directory.
+- Mount points cannot be filesystem roots, the user's home directory, or any of its ancestors.
 - SSH and sshfs are invoked directly via `os/exec` with argv, never through a shell, preventing injection.
 - Child exit codes, `Ctrl+C`, and terminal resizes are handled.
 - `.gitignore` excludes private keys, certificates, `.env`, build artifacts, and local caches by default to reduce accidental commits.
@@ -385,7 +397,7 @@ Test coverage includes:
 - Password autofill is unavailable on OpenSSH < 8.4 and falls back to terminal input.
 - sshfs mounting depends on the remote SFTP subsystem and permissions; a successful mount of `/` does not mean everything is readable. If permissions are insufficient, use `~` or set a directory via `remote_paths`.
 - Headless Linux without Secret Service may have no usable keyring; saving passwords then fails, but plain SSH still works.
-- Windows can compile the config-management TUI, but sshfs/FUSE mounting and overwrite write-back are not primary, verified targets; Linux/macOS are recommended.
+- On Windows, AskPass cannot prompt for host key confirmation. For the first connection, run `ssh prod` in PowerShell with your actual alias and verify the fingerprint before accepting the key.
 - Terminals usually cannot distinguish `Ctrl+M` from `Enter`; use `m` for forced mount.
 
 ## Contributing
