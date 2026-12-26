@@ -9,45 +9,9 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
-	"betterSSH/internal/keyring"
+	"betterSSH/internal/mount"
 	"betterSSH/internal/settings"
 )
-
-type fakeStore struct {
-	data   map[string]string
-	getErr error
-	setErr error
-	delErr error
-}
-
-func newFakeStore() *fakeStore { return &fakeStore{data: map[string]string{}} }
-
-func (f *fakeStore) Set(key, password string) error {
-	if f.setErr != nil {
-		return f.setErr
-	}
-	f.data[key] = password
-	return nil
-}
-
-func (f *fakeStore) Get(key string) (string, error) {
-	if f.getErr != nil {
-		return "", f.getErr
-	}
-	v, ok := f.data[key]
-	if !ok {
-		return "", keyring.ErrNotFound
-	}
-	return v, nil
-}
-
-func (f *fakeStore) Delete(key string) error {
-	if f.delErr != nil {
-		return f.delErr
-	}
-	delete(f.data, key)
-	return nil
-}
 
 func testConfig() string {
 	return `# top
@@ -69,21 +33,17 @@ Host *
 `
 }
 
-func newTestModel(t *testing.T) (*Model, *fakeStore, string) {
+func newTestModel(t *testing.T) *Model {
 	t.Helper()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config")
 	if err := os.WriteFile(path, []byte(testConfig()), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	store := newFakeStore()
 	m, err := New(Options{
-		ConfigPath:       path,
-		SettingsPath:     filepath.Join(dir, "settings.json"),
-		Executable:       "/tmp/betterSSH",
-		Store:            store,
-		AskPassSupported: true,
-		SSHVersion:       "OpenSSH_9.6p1",
+		ConfigPath:   path,
+		SettingsPath: filepath.Join(dir, "settings.json"),
+		Dependencies: mount.DependencyReport{SSH: "/usr/bin/ssh"},
 		CheckConfig: func(string, string) (bool, string) {
 			return true, "OpenSSH 校验通过"
 		},
@@ -93,7 +53,7 @@ func newTestModel(t *testing.T) (*Model, *fakeStore, string) {
 	}
 	m.width = 120
 	m.height = 30
-	return m, store, path
+	return m
 }
 
 func key(s string) tea.KeyMsg {
@@ -129,7 +89,7 @@ func TestFuzzyMatch(t *testing.T) {
 }
 
 func TestNewListsConcreteHostsAndFilters(t *testing.T) {
-	m, _, _ := newTestModel(t)
+	m := newTestModel(t)
 	if len(m.rows) != 2 {
 		t.Fatalf("rows = %d, want 2", len(m.rows))
 	}
@@ -147,8 +107,8 @@ func TestNewListsConcreteHostsAndFilters(t *testing.T) {
 }
 
 func TestDeleteHostRequiresConfirmation(t *testing.T) {
-	m, store, path := newTestModel(t)
-	store.data["alice@alpha.example:2222"] = "stored-secret"
+	m := newTestModel(t)
+	path := m.ConfigPath
 	m.Update(key("d"))
 	if m.mode != modeConfirm {
 		t.Fatalf("mode = %v, want confirm", m.mode)
@@ -156,16 +116,11 @@ func TestDeleteHostRequiresConfirmation(t *testing.T) {
 	if _, err := os.Stat(path + ".bak"); err == nil {
 		t.Fatal("backup created before confirmation")
 	}
-	_, cmd := m.Update(key("enter"))
-	if cmd == nil {
-		t.Fatal("expected automatic keyring deletion command")
+	if _, cmd := m.Update(key("enter")); cmd != nil || m.mode != modeConfirm {
+		t.Fatalf("Enter must not confirm destructive delete: mode=%v cmd=%v", m.mode, cmd)
 	}
-	m.Update(cmd())
-	if m.mode != modeList {
-		t.Fatalf("mode after confirm = %v", m.mode)
-	}
-	if _, ok := store.data["alice@alpha.example:2222"]; ok {
-		t.Fatal("keyring password was not deleted with host")
+	if _, cmd := m.Update(key("y")); cmd != nil || m.mode != modeList || m.isErr {
+		t.Fatalf("delete should finish after writing config: mode=%v cmd=%v status=%q", m.mode, cmd, m.status)
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -187,7 +142,8 @@ func TestDeleteHostRequiresConfirmation(t *testing.T) {
 }
 
 func TestEditHostPreservesUnknownAndComments(t *testing.T) {
-	m, _, path := newTestModel(t)
+	m := newTestModel(t)
+	path := m.ConfigPath
 	m.Update(key("e"))
 	if m.mode != modeHostForm || m.form == nil {
 		t.Fatalf("mode = %v form=%v", m.mode, m.form)
@@ -214,7 +170,8 @@ func TestEditHostPreservesUnknownAndComments(t *testing.T) {
 }
 
 func TestExtraOptionEditorSaves(t *testing.T) {
-	m, _, path := newTestModel(t)
+	m := newTestModel(t)
+	path := m.ConfigPath
 	m.Update(key("e"))
 	if m.mode != modeHostForm || m.form == nil {
 		t.Fatalf("mode = %v form=%v", m.mode, m.form)
@@ -232,7 +189,7 @@ func TestExtraOptionEditorSaves(t *testing.T) {
 	if m.mode != modeHostForm || len(m.form.extras) != 3 {
 		t.Fatalf("extra apply failed: mode=%v extras=%+v", m.mode, m.form.extras)
 	}
-	m.form.setFocus(fieldPassword)
+	m.Update(key("tab"))
 	m.Update(key("enter"))
 	if m.mode != modeConfirm {
 		t.Fatalf("editing should require confirmation, mode=%v", m.mode)
@@ -251,7 +208,7 @@ func TestExtraOptionEditorSaves(t *testing.T) {
 }
 
 func TestExtraOptionEditorRejectsManagedKey(t *testing.T) {
-	m, _, _ := newTestModel(t)
+	m := newTestModel(t)
 	m.Update(key("e"))
 	m.form.setFocus(fieldExtra)
 	m.Update(key("enter"))
@@ -270,7 +227,8 @@ func TestExtraOptionEditorRejectsManagedKey(t *testing.T) {
 }
 
 func TestSaveHostReportsCheckFailure(t *testing.T) {
-	m, _, path := newTestModel(t)
+	m := newTestModel(t)
+	path := m.ConfigPath
 	m.checkConfig = func(string, string) (bool, string) {
 		return false, "OpenSSH 校验失败：Bad yes/no argument: maybe"
 	}
@@ -298,37 +256,84 @@ func TestSaveHostReportsCheckFailure(t *testing.T) {
 	}
 }
 
-func TestSavePasswordUsesKeyringAndNeverConfig(t *testing.T) {
-	m, store, path := newTestModel(t)
+func TestSetupKeyRequiresExplicitConfirmation(t *testing.T) {
+	m := newTestModel(t)
+	if _, cmd := m.Update(key("p")); cmd != nil || m.mode != modeConfirm {
+		t.Fatalf("p should only ask for confirmation: mode=%v cmd=%v", m.mode, cmd)
+	}
+	view := m.View()
+	for _, want := range []string{"设置密钥", "alpha", "alice@alpha.example:2222", "生成一对新密钥", "[y]"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("confirmation missing %q:\n%s", want, view)
+		}
+	}
+	if _, cmd := m.Update(key("enter")); cmd != nil || m.mode != modeConfirm {
+		t.Fatal("Enter must not install the public key")
+	}
+	if _, cmd := m.Update(key("esc")); cmd != nil || m.mode != modeList || m.confirm != nil || m.busy != "" {
+		t.Fatal("Esc should cancel key setup")
+	}
+	m.Update(key("j"))
 	m.Update(key("p"))
-	if m.mode != modePassword || m.password == nil {
-		t.Fatalf("mode=%v password=%v", m.mode, m.password)
+	if view := m.View(); !strings.Contains(view, "bob@gamma.example:22") || !strings.Contains(view, "更新 IdentityFile") {
+		t.Fatalf("confirmation did not follow selection:\n%s", view)
 	}
-	m.password.input.SetValue("hunter2")
-	m.Update(key("enter"))
-	if m.mode != modeConfirm {
-		t.Fatalf("mode = %v, want confirm", m.mode)
+	if _, cmd := m.Update(key("n")); cmd != nil || m.mode != modeList || m.selectedAlias() != "gamma" {
+		t.Fatal("n should cancel and preserve the selection")
 	}
-	_, cmd := m.Update(key("enter"))
-	if cmd == nil {
-		t.Fatal("expected keyring command")
+}
+
+func TestSetupKeySwitchesIdentity(t *testing.T) {
+	m := newTestModel(t)
+	for _, path := range []string{"~/.ssh/betterSSH-1/gamma.example", "~/.ssh/betterSSH-2/gamma.example"} {
+		before, err := os.ReadFile(m.ConfigPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.Update(keySetupFinishedMsg{alias: "gamma", index: m.rows[1].Index, identityFile: path})
+		if m.isErr || m.rows[1].IdentityFile != path || m.selectedAlias() != "gamma" {
+			t.Fatalf("row = %+v, status = %s", m.rows[1], m.status)
+		}
+		if !strings.Contains(m.tableRow(m.rows[1], true), path) {
+			t.Fatalf("missing new path in list: %s", m.View())
+		}
+		backup, err := os.ReadFile(m.ConfigPath + ".bak")
+		if err != nil || string(backup) != string(before) {
+			t.Fatalf("backup does not preserve previous config: %v", err)
+		}
+		data, err := os.ReadFile(m.ConfigPath)
+		want := strings.Replace(testConfig(), "    User bob\n", "    User bob\n    IdentityFile "+path+"\n", 1)
+		if err != nil || string(data) != want {
+			t.Fatalf("unexpected Host edit: %v\n%s", err, data)
+		}
 	}
-	msg := cmd()
-	m.Update(msg)
-	if store.data["alice@alpha.example:2222"] != "hunter2" {
-		t.Fatalf("keyring data = %#v", store.data)
+}
+
+func TestSetupKeyCompletion(t *testing.T) {
+	m := newTestModel(t)
+	m.Update(key("p"))
+	if _, cmd := m.Update(key("y")); cmd == nil || m.mode != modeList || m.busy == "" || m.confirm != nil {
+		t.Fatalf("y should launch setup: mode=%v busy=%q cmd=%v", m.mode, m.busy, cmd)
 	}
-	data, _ := os.ReadFile(path)
-	if strings.Contains(string(data), "hunter2") {
-		t.Fatal("password written to config")
+	m.Update(key("j"))
+	m.Update(keySetupFinishedMsg{alias: "alpha", index: 0, identityFile: "~/.ssh/betterSSH-1/alpha.example"})
+	if m.busy != "" || m.isErr || m.selectedAlias() != "alpha" || !strings.Contains(m.status, "alpha") {
+		t.Fatalf("setup completion: selection=%q status=%q busy=%q", m.selectedAlias(), m.status, m.busy)
 	}
-	if strings.Contains(m.status, "hunter2") {
-		t.Fatal("password written to status")
+	m.Update(key("p"))
+	m.Update(key("y"))
+	m.Update(keySetupFinishedMsg{alias: "alpha", err: errors.New("permission denied")})
+	if m.mode != modeError || m.busy != "" || !strings.Contains(m.View(), "permission denied") {
+		t.Fatalf("setup failure missing from view:\n%s", m.View())
+	}
+	m.Update(key("esc"))
+	if m.mode != modeList || m.selectedAlias() != "alpha" {
+		t.Fatal("dismissing setup error should restore the selected host")
 	}
 }
 
 func TestSearchKeysAndClear(t *testing.T) {
-	m, _, _ := newTestModel(t)
+	m := newTestModel(t)
 	m.Update(key("/"))
 	if m.mode != modeSearch {
 		t.Fatalf("mode = %v", m.mode)
@@ -345,7 +350,7 @@ func TestSearchKeysAndClear(t *testing.T) {
 }
 
 func TestAllViewsRender(t *testing.T) {
-	m, _, _ := newTestModel(t)
+	m := newTestModel(t)
 	m.width, m.height = 100, 30
 	if v := m.View(); !strings.Contains(v, "betterSSH") || !strings.Contains(v, "alpha") {
 		t.Fatalf("list view missing content:\n%s", v)
@@ -353,6 +358,27 @@ func TestAllViewsRender(t *testing.T) {
 	if v := m.View(); !strings.Contains(v, "挂载点:") || !strings.Contains(v, "~/sshfs/alpha") {
 		t.Fatalf("list view does not show mount point:\n%s", v)
 	}
+	if v := m.View(); !strings.Contains(v, "c 直连") || !strings.Contains(v, "? 全部") {
+		t.Fatalf("wide footer missing shortcuts:\n%s", v)
+	}
+	m.width = 60
+	if v := m.View(); !strings.Contains(v, "a 新建") || !strings.Contains(v, "? 帮助") {
+		t.Fatalf("narrow footer missing shortcuts:\n%s", v)
+	}
+	for _, w := range []int{40, 51, 52, 95, 96} {
+		m.width = w
+		v := m.View()
+		if !strings.Contains(v, "? 帮助") && !strings.Contains(v, "? 全部") {
+			t.Fatalf("width %d footer missing help key:\n%s", w, v)
+		}
+		if !strings.Contains(v, "p 设置密钥") {
+			t.Fatalf("width %d footer missing key setup:\n%s", w, v)
+		}
+		if !strings.Contains(v, "q 退出") {
+			t.Fatalf("width %d footer truncated before quit:\n%s", w, v)
+		}
+	}
+	m.width = 100
 	m.Update(key("e"))
 	if v := m.View(); !strings.Contains(v, "编辑 Host") || !strings.Contains(v, "Host 别名") {
 		t.Fatalf("form view missing content:\n%s", v)
@@ -365,20 +391,17 @@ func TestAllViewsRender(t *testing.T) {
 	}
 	m.settingsForm = nil
 	m.mode = modeList
-	m.Update(key("p"))
-	if v := m.View(); !strings.Contains(v, "保存密码") {
-		t.Fatalf("password view missing content:\n%s", v)
-	}
-	m.password = nil
-	m.mode = modeList
 	m.Update(key("d"))
 	if v := m.View(); !strings.Contains(v, "删除 Host") {
 		t.Fatalf("confirm view missing content:\n%s", v)
 	}
 	m.confirm = nil
 	m.mode = modeHelp
-	if v := m.View(); !strings.Contains(v, "安全") || !strings.Contains(v, "AskPass") {
+	if v := m.View(); !strings.Contains(v, "安全") || !strings.Contains(v, "公钥认证") {
 		t.Fatalf("help view missing content:\n%s", v)
+	}
+	if v := m.View(); !strings.Contains(v, "c 直接连接") || !strings.Contains(v, "p 设置密钥") || !strings.Contains(v, "需按 y") {
+		t.Fatalf("help view missing new shortcuts:\n%s", v)
 	}
 	m.mode = modeMountError
 	m.mountFail = &mountFailure{
@@ -398,7 +421,7 @@ func TestAllViewsRender(t *testing.T) {
 }
 
 func TestNarrowTerminalResize(t *testing.T) {
-	m, _, _ := newTestModel(t)
+	m := newTestModel(t)
 	m.Update(tea.WindowSizeMsg{Width: 40, Height: 16})
 	if m.width != 40 || m.height != 16 {
 		t.Fatalf("size = %dx%d", m.width, m.height)
@@ -413,7 +436,7 @@ func TestNarrowTerminalResize(t *testing.T) {
 }
 
 func TestSettingsKeyboardEditing(t *testing.T) {
-	m, _, _ := newTestModel(t)
+	m := newTestModel(t)
 	m.Update(key("s"))
 	if m.mode != modeSettings || m.settingsForm == nil {
 		t.Fatalf("mode=%v form=%v", m.mode, m.settingsForm)
@@ -459,7 +482,7 @@ func TestSettingsKeyboardEditing(t *testing.T) {
 }
 
 func TestSettingsRejectsInvalidTerm(t *testing.T) {
-	m, _, _ := newTestModel(t)
+	m := newTestModel(t)
 	m.Update(key("s"))
 	m.settingsForm.setFocus(settingTerm)
 	m.settingsForm.term.SetValue("xterm 256")
@@ -473,7 +496,7 @@ func TestSettingsRejectsInvalidTerm(t *testing.T) {
 }
 
 func TestSettingsTermSaved(t *testing.T) {
-	m, _, _ := newTestModel(t)
+	m := newTestModel(t)
 	m.Update(key("s"))
 	m.settingsForm.setFocus(settingTerm)
 	m.settingsForm.term.SetValue("screen-256color")
@@ -497,35 +520,8 @@ func TestSettingsTermSaved(t *testing.T) {
 	}
 }
 
-func TestEditFormSavesPasswordAfterConfigWrite(t *testing.T) {
-	m, store, path := newTestModel(t)
-	m.Update(key("e"))
-	m.form.savePassword = true
-	m.form.inputs[fieldPassword].SetValue("new-secret")
-	m.Update(key("enter")) // overwrite confirmation
-	if m.mode != modeConfirm {
-		t.Fatalf("mode = %v", m.mode)
-	}
-	_, cmd := m.Update(key("enter"))
-	if cmd == nil {
-		t.Fatal("expected password command")
-	}
-	msg := cmd()
-	m.Update(msg)
-	if store.data["alice@alpha.example:2222"] != "new-secret" {
-		t.Fatalf("stored = %#v", store.data)
-	}
-	data, _ := os.ReadFile(path)
-	if strings.Contains(string(data), "new-secret") {
-		t.Fatal("password written to config")
-	}
-	if m.form != nil {
-		t.Fatal("form should be closed after successful save")
-	}
-}
-
 func TestMountSetupFailureCanContinueUnlessStrict(t *testing.T) {
-	m, _, _ := newTestModel(t)
+	m := newTestModel(t)
 	m.Update(preparedConnectMsg{
 		prep: connectPrep{WantMount: true, Alias: "alpha", HostName: "alpha.example", User: "alice", Port: 22},
 		err:  errors.New("sshfs not found"),
@@ -554,7 +550,7 @@ func TestMountSetupFailureCanContinueUnlessStrict(t *testing.T) {
 }
 
 func TestSSHExitPromptsAndKeepsMount(t *testing.T) {
-	m, _, _ := newTestModel(t)
+	m := newTestModel(t)
 	m.isMounted = func(string) (bool, error) { return true, nil }
 	m.settings.AutoUnmount = false
 	m.Update(sshFinishedMsg{prep: connectPrep{
@@ -575,8 +571,97 @@ func TestSSHExitPromptsAndKeepsMount(t *testing.T) {
 	}
 }
 
+func TestListShortcutKeys(t *testing.T) {
+	m := newTestModel(t)
+
+	m.Update(key("a"))
+	if m.mode != modeHostForm || m.form == nil || m.form.editing {
+		t.Fatalf("a should open new host form: mode=%v form=%v", m.mode, m.form)
+	}
+	m.Update(key("esc"))
+	if m.mode != modeList {
+		t.Fatalf("esc mode = %v", m.mode)
+	}
+
+	m.Update(key("n"))
+	if m.mode != modeHostForm || m.form == nil || m.form.editing {
+		t.Fatalf("n alias should open new host form: mode=%v form=%v", m.mode, m.form)
+	}
+	m.Update(key("esc"))
+
+	for _, shortcut := range []string{"P", "x"} {
+		if _, cmd := m.Update(key(shortcut)); cmd != nil || m.mode != modeList {
+			t.Fatalf("obsolete shortcut %q triggered an action", shortcut)
+		}
+	}
+
+	m.settings.DefaultAction = settings.ActionMountConnect
+	_, cmd := m.Update(key("c"))
+	if m.mode != modeList || cmd == nil {
+		t.Fatalf("c should prepare direct connect: mode=%v cmd=%v", m.mode, cmd)
+	}
+	msg, ok := cmd().(preparedConnectMsg)
+	if !ok || msg.err != nil || msg.prep.WantMount {
+		t.Fatalf("c connect prep = %#v", msg)
+	}
+}
+
+func TestUnmountConfirmRequiresExplicitY(t *testing.T) {
+	m := newTestModel(t)
+	m.isMounted = func(string) (bool, error) { return true, nil }
+	m.Update(key("u"))
+	if m.mode != modeConfirm || m.confirm == nil || m.confirm.kind != confirmUnmount {
+		t.Fatalf("u should open unmount confirm: mode=%v confirm=%+v", m.mode, m.confirm)
+	}
+	if _, cmd := m.Update(key("enter")); cmd != nil || m.mode != modeConfirm {
+		t.Fatalf("Enter must not confirm unmount: mode=%v cmd=%v", m.mode, cmd)
+	}
+	_, cmd := m.Update(key("y"))
+	if cmd == nil || m.mode != modeList {
+		t.Fatalf("y should start unmount: mode=%v cmd=%v", m.mode, cmd)
+	}
+	if !strings.Contains(m.busy, "卸载") {
+		t.Fatalf("busy = %q", m.busy)
+	}
+}
+
+func TestEmptyListEnterOpensNewHost(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config")
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m, err := New(Options{
+		ConfigPath:   path,
+		SettingsPath: filepath.Join(dir, "settings.json"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Update(key("enter"))
+	if m.mode != modeHostForm || m.form == nil || m.form.editing {
+		t.Fatalf("Enter on empty list should open new host form: mode=%v form=%v", m.mode, m.form)
+	}
+}
+
+func TestMountExistsEnterReusesExisting(t *testing.T) {
+	m := newTestModel(t)
+	m.mountExists = &mountExisting{prep: connectPrep{
+		Alias: "alpha", HostName: "alpha.example", User: "alice", Port: 2222,
+		MountPoint: "/tmp/mnt", RemotePath: "/", WantMount: true,
+	}}
+	m.mode = modeMountExists
+	_, cmd := m.Update(key("enter"))
+	if cmd == nil || m.mode != modeList || m.mountExists != nil {
+		t.Fatalf("Enter should reuse existing mount: mode=%v msg=%v cmd=%v", m.mode, m.mountExists, cmd)
+	}
+	if !strings.Contains(m.status, "复用已有挂载点") {
+		t.Fatalf("status = %q", m.status)
+	}
+}
+
 func TestSSHExitPromptUnmount(t *testing.T) {
-	m, _, _ := newTestModel(t)
+	m := newTestModel(t)
 	m.isMounted = func(string) (bool, error) { return true, nil }
 	m.settings.AutoUnmount = false
 	m.Update(sshFinishedMsg{prep: connectPrep{
@@ -595,7 +680,7 @@ func TestSSHExitPromptUnmount(t *testing.T) {
 }
 
 func TestSSHExitAutoUnmountSkipsPrompt(t *testing.T) {
-	m, _, _ := newTestModel(t)
+	m := newTestModel(t)
 	m.isMounted = func(string) (bool, error) { return true, nil }
 	m.settings.AutoUnmount = true
 	_, cmd := m.Update(sshFinishedMsg{prep: connectPrep{

@@ -62,7 +62,7 @@ func ExpandPath(path string) (string, error) {
 	if path == "" {
 		return "", errors.New("empty path")
 	}
-	if path == "~" || strings.HasPrefix(path, "~/") {
+	if path == "~" || (len(path) >= 2 && path[0] == '~' && os.IsPathSeparator(path[1])) {
 		home, err := os.UserHomeDir()
 		if err != nil {
 			return "", fmt.Errorf("determine home directory: %w", err)
@@ -87,13 +87,13 @@ func ValidateMountPoint(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if abs == string(filepath.Separator) {
-		return "", errors.New("refusing to use / as a mount point")
+	if filepath.Dir(abs) == abs {
+		return "", fmt.Errorf("refusing to use %s as a mount point", abs)
 	}
 	home, err := os.UserHomeDir()
 	if err == nil && home != "" {
-		home = filepath.Clean(home)
-		if abs == home || strings.HasPrefix(home, abs+string(filepath.Separator)) {
+		// A local relative path means home is at or below the mount point.
+		if rel, err := filepath.Rel(abs, home); err == nil && filepath.IsLocal(rel) {
 			return "", fmt.Errorf("refusing to mount over home directory or its parent: %s", abs)
 		}
 	}

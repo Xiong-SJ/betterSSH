@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"betterSSH/internal/config"
-	"betterSSH/internal/keyring"
 	"betterSSH/internal/mount"
 	"betterSSH/internal/settings"
 	sshutil "betterSSH/internal/ssh"
@@ -26,7 +25,6 @@ type cliContext struct {
 	stderr       io.Writer
 	configPath   string
 	settingsPath string
-	executable   string
 	cfg          *config.File
 	settings     settings.Settings
 }
@@ -73,17 +71,12 @@ func newCLIContext(stdin io.Reader, stdout, stderr io.Writer) (*cliContext, erro
 	if err != nil {
 		return nil, err
 	}
-	exe, _ := os.Executable()
-	if exe != "" {
-		exe, _ = filepath.Abs(exe)
-	}
 	return &cliContext{
 		stdin:        stdin,
 		stdout:       stdout,
 		stderr:       stderr,
 		configPath:   configPath,
 		settingsPath: settingsPath,
-		executable:   exe,
 		cfg:          cfg,
 		settings:     st,
 	}, nil
@@ -101,7 +94,7 @@ func (c *cliContext) findHost(alias string) (int, error) {
 }
 
 func (c *cliContext) target(alias string) (int, config.ResolvedHost, sshutil.Target, error) {
-	if !config.IsConcreteAlias(alias) {
+	if !config.IsConcreteAlias(alias) || strings.HasPrefix(alias, "-") || strings.ContainsAny(alias, "@/\r\n\t ") {
 		return -1, config.ResolvedHost{}, sshutil.Target{}, fmt.Errorf("%q 不是可连接的 Host 别名", alias)
 	}
 	idx, err := c.findHost(alias)
@@ -291,7 +284,6 @@ func cmdShow(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "MountPoint: %s\n", point)
 	fmt.Fprintf(stdout, "RemotePath: %s\n", c.settings.RemotePathFor(alias))
 	fmt.Fprintf(stdout, "Mounted: %s\n", mounted)
-	fmt.Fprintf(stdout, "KeyringKey: %s\n", keyring.Key(resolved.User, resolved.HostName, resolved.Port))
 	fmt.Fprintf(stdout, "Config: %s\n", shortPath(c.configPath))
 	return 0
 }
@@ -413,12 +405,8 @@ func cmdRemove(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if err != nil {
 		return setupError(stderr, err)
 	}
-	key := ""
-	if resolved, err := c.cfg.Resolve(idx); err == nil {
-		key = keyring.Key(resolved.User, resolved.HostName, resolved.Port)
-	}
 	if !*yes {
-		if !confirm(c.stdin, c.stdout, fmt.Sprintf("删除 Host %s 及其字段，并自动删除对应系统钥匙串密码?（将生成 config.bak）", alias)) {
+		if !confirm(c.stdin, c.stdout, fmt.Sprintf("删除 Host %s 及其字段?（将生成 config.bak）", alias)) {
 			fmt.Fprintln(stdout, "已取消")
 			return 0
 		}
@@ -431,20 +419,6 @@ func cmdRemove(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintf(stdout, "已删除 Host %s\n", alias)
 	fmt.Fprintf(stdout, "配置: %s；备份: %s\n", shortPath(c.configPath), shortPath(c.cfg.BackupPath()))
-	if key == "" {
-		fmt.Fprintln(stderr, "警告: 无法解析 User/HostName/Port，未自动删除钥匙串密码")
-		return 0
-	}
-	found, err := deleteStoredPassword(key)
-	if err != nil {
-		fmt.Fprintf(stderr, "警告: Host 已删除，但删除系统钥匙串密码失败（%s）：%v\n", key, err)
-		return 1
-	}
-	if found {
-		fmt.Fprintf(stdout, "已删除系统钥匙串密码（%s）\n", key)
-	} else {
-		fmt.Fprintf(stdout, "未发现对应系统钥匙串密码（%s）\n", key)
-	}
 	return 0
 }
 
@@ -532,6 +506,36 @@ func cmdMount(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	return 0
 }
 
+func cmdSetupKey(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	fs := newFlagSet("setup-key", "setup-key <alias> [--yes]\n每次生成以 HostName 命名的新密钥，安装到远端 POSIX 账户，验证后更新 IdentityFile。旧密钥和旧授权会保留。\n示例: betterSSH setup-key prod", stderr)
+	yes := fs.Bool("yes", false, "跳过安装确认，OpenSSH 仍可能提示认证")
+	alias, err := parseAliasFlags(fs, args)
+	if err != nil {
+		return flagError(stderr, err)
+	}
+	c, err := newCLIContext(stdin, stdout, stderr)
+	if err != nil {
+		return setupError(stderr, err)
+	}
+	idx, resolved, target, err := c.target(alias)
+	if err != nil {
+		return setupError(stderr, err)
+	}
+	if !*yes && !confirm(stdin, stdout, fmt.Sprintf("为 %s（%s:%d）生成并安装新密钥，验证后更新 IdentityFile，保留旧授权？", alias, remoteTarget(target), target.Port)) {
+		fmt.Fprintln(stdout, "已取消")
+		return 0
+	}
+	identity, err := sshutil.SetupKey(alias, resolved.HostName, stdin, stdout, stderr)
+	if err != nil {
+		return setupError(stderr, fmt.Errorf("为 %s 设置密钥失败: %w", alias, err))
+	}
+	if err := c.cfg.SaveIdentity(idx, identity); err != nil {
+		return setupError(stderr, fmt.Errorf("公钥已安装，但写入 IdentityFile 失败，新私钥为 %s: %w", identity, err))
+	}
+	fmt.Fprintf(stdout, "已为 %s 设置密钥，IdentityFile = %s\n", alias, identity)
+	return 0
+}
+
 func cmdConnect(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := newFlagSet("connect", "<alias> [--mount|--no-mount] [--unmount-after] [--remote PATH] [--mountpoint PATH]", stderr)
 	mountFlag := fs.Bool("mount", false, "强制 sshfs 挂载后连接")
@@ -587,10 +591,6 @@ func cmdConnect(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 
 	cmd := sshutil.BuildSSH(alias)
-	supported, _ := c.askPassSupport()
-	if warning := c.configureAskPass(cmd, target, supported); warning != "" {
-		fmt.Fprintln(stderr, "警告:", warning)
-	}
 	cmd.Env = sshutil.WithTerm(cmd.Env, c.settings.TermOrDefault())
 	cmd.Stdin = c.stdin
 	cmd.Stdout = c.stdout
@@ -681,10 +681,6 @@ func (c *cliContext) mountAlias(alias string, target sshutil.Target, remoteOverr
 	if err != nil {
 		return nil, err
 	}
-	supported, _ := c.askPassSupport()
-	if warning := c.configureAskPass(cmd, target, supported); warning != "" {
-		fmt.Fprintln(c.stderr, "警告:", warning)
-	}
 	cmd.Stdin = c.stdin
 	cmd.Stdout = c.stdout
 	cmd.Stderr = c.stderr
@@ -708,14 +704,6 @@ func (c *cliContext) unmountPoint(point string) error {
 	return mount.Unmount(ctx, point)
 }
 
-func (c *cliContext) askPassSupport() (bool, string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	version, supported, _ := sshutil.AskPassSupport(ctx, "ssh")
-	return supported, version
-}
-
-// configureAskPass only ever places the keyring key in the child environment.
 func (c *cliContext) reportConfigCheck(stdout, stderr io.Writer, alias string) {
 	sshPath, err := exec.LookPath("ssh")
 	if err != nil {
@@ -732,40 +720,6 @@ func (c *cliContext) reportConfigCheck(stdout, stderr io.Writer, alias string) {
 		return
 	}
 	fmt.Fprintf(stdout, "OpenSSH 校验通过（ssh -G -F %s %s）\n", shortPath(c.configPath), alias)
-}
-
-func (c *cliContext) configureAskPass(cmd *exec.Cmd, target sshutil.Target, supported bool) string {
-	cmd.Env = sshutil.WithoutAskPass(os.Environ())
-	key := keyring.Key(target.User, target.HostName, target.Port)
-	if _, err := passwordStore.Get(key); err != nil {
-		if errors.Is(err, keyring.ErrNotFound) {
-			return ""
-		}
-		return "读取系统钥匙串失败，将回退到终端输入密码"
-	}
-	if !supported {
-		return "已保存密码，但当前 OpenSSH 不支持 SSH_ASKPASS_REQUIRE=force；请手动输入密码"
-	}
-	if c.executable == "" {
-		return "无法确定 betterSSH 可执行文件路径，请手动输入密码"
-	}
-	if err := sshutil.ApplyAskPass(cmd, c.executable, key); err != nil {
-		return "AskPass 初始化失败，请手动输入密码"
-	}
-	return ""
-}
-
-func deleteStoredPassword(key string) (bool, error) {
-	if _, err := passwordStore.Get(key); err != nil {
-		if errors.Is(err, keyring.ErrNotFound) {
-			return false, nil
-		}
-		return false, err
-	}
-	if err := passwordStore.Delete(key); err != nil {
-		return true, err
-	}
-	return true, nil
 }
 
 func remoteTarget(target sshutil.Target) string {

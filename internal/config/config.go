@@ -622,7 +622,11 @@ func (f *File) Resolve(index int) (ResolvedHost, error) {
 	if r.User == "" {
 		r.User = currentUser()
 	}
-	r.IdentityFile = get("IdentityFile")
+	// IdentityFile is additive. Display the block's own key before inherited ones.
+	r.IdentityFile = h.Field("IdentityFile")
+	if r.IdentityFile == "" {
+		r.IdentityFile = get("IdentityFile")
+	}
 	r.ProxyJump = get("ProxyJump")
 	r.ServerAliveInterval = get("ServerAliveInterval")
 	r.Port = DefaultPort

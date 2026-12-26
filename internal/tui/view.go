@@ -37,8 +37,6 @@ func (m *Model) View() string {
 		return m.extraFormView()
 	case modeSettings:
 		return m.settingsView()
-	case modePassword:
-		return m.passwordView()
 	case modeConfirm:
 		return m.confirmView()
 	case modeError:
@@ -71,15 +69,14 @@ func (m *Model) listView() string {
 	b.WriteString("\n")
 
 	query := strings.TrimSpace(m.search.Value())
-	if m.mode == modeSearch {
+	switch {
+	case m.mode == modeSearch:
 		b.WriteString(m.search.View())
-	} else if query != "" {
+	case query != "":
 		b.WriteString(styleOK.Render(fmt.Sprintf("搜索: %s (%d/%d)  Esc 清除", query, len(m.visible), len(m.rows))))
-	} else {
-		b.WriteString(styleMuted.Render("按 / 搜索 · Enter 连接 · m 挂载并连接"))
+	default:
+		b.WriteString(m.mountDetailLine())
 	}
-	b.WriteString("\n")
-	b.WriteString(m.mountDetailLine())
 	b.WriteString("\n")
 	b.WriteString(m.tableHeader())
 	b.WriteString("\n")
@@ -88,7 +85,7 @@ func (m *Model) listView() string {
 	if len(m.visible) == 0 {
 		var msg string
 		if len(m.rows) == 0 {
-			msg = "还没有可管理的 Host。按 n 新建一个。"
+			msg = "还没有可管理的 Host。按 a 新建一个。"
 		} else {
 			msg = "没有匹配的 Host。按 Esc 清除搜索。"
 		}
@@ -138,8 +135,7 @@ func (m *Model) mountDetailLine() string {
 	remote := m.settings.RemotePathFor(row.Alias)
 	return styleMuted.Render("挂载点: ") +
 		styleOK.Render(displayPath(point)) +
-		styleMuted.Render("   ←   "+row.Alias+":"+remote) +
-		styleMuted.Render("   (m 挂载并连接)")
+		styleMuted.Render("  ←  "+row.Alias+":"+remote)
 }
 
 func (m *Model) listHelpLines() []string {
@@ -150,10 +146,16 @@ func (m *Model) listHelpLines() []string {
 	if m.busy != "" {
 		return []string{"请稍候 · Ctrl+C 退出"}
 	}
-	return []string{
-		enter + " · m 挂载连接 · e 编辑 · n 新建 · d 删除 · u 卸载",
-		"s 设置 · p 保存密码 · x 删除密码 · / 搜索 · r 重载 · ? 帮助 · q 退出",
+	actions := enter + " · m 挂载 · p 设置密钥"
+	more := "a 新建 · ? 帮助 · q 退出"
+	if m.width >= 96 {
+		actions = enter + " · c 直连 · m 挂载 · p 设置密钥"
+		more = "e 编辑 · a 新建 · d 删除 · s 设置 · / 搜索 · ? 全部 · q 退出"
 	}
+	if runewidth.StringWidth(actions)+3+runewidth.StringWidth(more) <= m.width {
+		return []string{actions + " · " + more}
+	}
+	return []string{actions, more}
 }
 
 type columns struct {
@@ -230,7 +232,11 @@ func (m *Model) tableRow(row hostRow, selected bool) string {
 	}
 	parts = append(parts, padCell(fmt.Sprintf("%d", row.Port), c.port))
 	if c.showIdentity {
-		parts = append(parts, padCell(row.IdentityFile, c.identity))
+		identity := row.IdentityFile
+		if runewidth.StringWidth(identity) > c.identity {
+			identity = identity[strings.LastIndexAny(identity, `/\`)+1:]
+		}
+		parts = append(parts, padCell(identity, c.identity))
 	}
 	line := strings.Join(parts, "  ")
 	line = truncate(line, m.width-2)
@@ -260,12 +266,12 @@ func (m *Model) hostFormView() string {
 
 	labels := []string{
 		"Host 别名", "HostName", "User", "Port",
-		"IdentityFile", "ProxyJump", "ServerAliveInterval", "额外配置", "保存密码",
+		"IdentityFile", "ProxyJump", "ServerAliveInterval", "额外配置",
 	}
 	placeholders := []string{
 		"例如: prod-web（空格分隔可多个）", f.inherited.HostName, f.inherited.User,
 		fmt.Sprintf("%d", f.inherited.Port), f.inherited.IdentityFile, f.inherited.ProxyJump,
-		f.inherited.ServerAliveInterval, "", "",
+		f.inherited.ServerAliveInterval, "",
 	}
 	for i := 0; i < hostFieldCount; i++ {
 		if i == fieldExtra {
@@ -276,21 +282,6 @@ func (m *Model) hostFormView() string {
 			line := fmt.Sprintf("%s  %-20s %s", focusMark(i == f.focus), labels[i], value)
 			b.WriteString(styleLine(i == f.focus, line))
 			b.WriteString("\n")
-			continue
-		}
-		if i == fieldPassword {
-			check := "[ ]"
-			if f.savePassword {
-				check = "[x]"
-			}
-			line := fmt.Sprintf("%s  %s 保存到系统钥匙串  Ctrl+S 切换", focusMark(i == f.focus), check)
-			b.WriteString(styleLine(i == f.focus, line))
-			b.WriteString("\n")
-			if f.savePassword {
-				b.WriteString(fmt.Sprintf("%s  %s\n", focusMark(false), f.inputs[i].View()))
-			} else {
-				b.WriteString(styleMuted.Render("          密码不会写入配置、argv、环境变量或日志\n"))
-			}
 			continue
 		}
 		value := f.inputs[i].View()
@@ -307,7 +298,7 @@ func (m *Model) hostFormView() string {
 		b.WriteString("\n")
 	}
 	b.WriteString("\n")
-	b.WriteString(styleMuted.Render("Tab/↑↓ 切换 · 额外配置行 Enter 编辑 · Ctrl+S 启用密码保存 · Enter 保存 · Esc 取消"))
+	b.WriteString(styleMuted.Render("Tab/↑↓ 切换 · 额外配置行 Enter 编辑 · Enter 保存 · Esc 取消"))
 	b.WriteString("\n")
 	return b.String()
 }
@@ -367,13 +358,6 @@ func (m *Model) settingsView() string {
 	} else {
 		b.WriteString(styleErr.Render(strings.Join(m.deps.Problems, "；")))
 	}
-	b.WriteString("\n")
-	b.WriteString(styleMuted.Render("AskPass: "))
-	if m.askPassSupported {
-		b.WriteString(styleOK.Render("支持（" + shortVersion(m.sshVersion) + "）"))
-	} else {
-		b.WriteString(styleErr.Render("不可用，已保存密码将回退到终端输入"))
-	}
 	b.WriteString("\n\n")
 	b.WriteString(styleMuted.Render("Tab/↑↓ 切换 · ←/→ 修改选项 · Space 切换开关 · Enter 保存 · Esc 取消"))
 	b.WriteString("\n")
@@ -386,36 +370,17 @@ func (m *Model) settingLine(idx int, label, value string) string {
 	return styleLine(idx == m.settingsForm.focus, line) + "\n"
 }
 
-func (m *Model) passwordView() string {
-	p := m.password
-	if p == nil {
-		return m.listView()
-	}
-	body := fmt.Sprintf("为 Host %s 保存 SSH 密码。\n\nservice = %s\nkey     = %s\n\n%s\n\n%s",
-		p.alias, "betterSSH", p.key, p.input.View(),
-		styleMuted.Render("密码只写入操作系统钥匙串；不会写入 config、argv、环境变量或日志。"))
-	if p.err != "" {
-		body += "\n\n" + styleErr.Render("✗ "+p.err)
-	}
-	return m.modalCard("保存密码", body, "Enter 下一步 · Esc 取消", false)
-}
-
 func (m *Model) confirmView() string {
 	c := m.confirm
 	if c == nil {
 		return m.listView()
 	}
-	body := c.body
-	hint := "[Enter/y] 确认    [Esc/n] 取消"
-	danger := false
-	switch c.kind {
-	case confirmDeleteHost, confirmUnmount, confirmDeletePassword:
-		danger = true
-		hint = "[Enter/y] 确认删除/卸载    [Esc/n] 取消"
-	case confirmSaveHost, confirmSavePassword, confirmSaveSettings:
+	hint := "[y] 确认    [Esc/n] 取消"
+	danger := c.kind == confirmDeleteHost || c.kind == confirmUnmount
+	if c.kind == confirmSaveHost || c.kind == confirmSaveSettings {
 		hint = "[Enter/y] 确认写入    [Esc/n] 返回"
 	}
-	return m.modalCard(c.title, body, hint, danger)
+	return m.modalCard(c.title, c.body, hint, danger)
 }
 
 func (m *Model) errorView() string {
@@ -441,7 +406,7 @@ func (m *Model) mountErrorView() string {
 		body = styleErr.Render("严格挂载模式已开启：不会继续启动 ssh。") + "\n\n" + body
 	}
 	if f.output != "" {
-		body += "\n\n" + styleMuted.Render("sshfs 输出（已过滤密码提示）:") + "\n" + styleCode.Render(tailLines(f.output, 12))
+		body += "\n\n" + styleMuted.Render("sshfs 输出:") + "\n" + styleCode.Render(tailLines(f.output, 12))
 	}
 	hint := "[Enter] 仍然连接    [r] 用远程 ~ 重试    [s] 设置    [Esc] 取消"
 	if f.strict {
@@ -473,7 +438,7 @@ func (m *Model) mountExistsView() string {
 	body := fmt.Sprintf("Host %s 的挂载点已存在：\n\n%s\n\n远程路径: %s\n\n按设置需要确认如何处理。",
 		e.prep.Alias, displayPath(e.prep.MountPoint), e.prep.RemotePath)
 	return m.modalCard("挂载点已存在", body,
-		"[u] 卸载后重新挂载    [c] 使用现有挂载并连接    [s] 设置    [Esc] 取消", false)
+		"[Enter/c] 使用现有挂载并连接    [u] 卸载后重新挂载    [s] 设置    [Esc] 取消", false)
 }
 
 func (m *Model) helpView() string {
@@ -485,18 +450,17 @@ func (m *Model) helpView() string {
 	b.WriteString(styleMuted.Render("设置: " + displayPath(m.SettingsPath)))
 	b.WriteString("\n\n")
 	b.WriteString(styleTitle.Render("快捷键") + "\n")
-	b.WriteString("Enter        按默认动作连接（当前: " + settingChoice(m.settings.DefaultAction) + "）\n")
-	b.WriteString("m / Ctrl+M   挂载并连接\n")
-	b.WriteString("e / n / d    编辑 / 新建 / 删除 Host（删除需确认）\n")
-	b.WriteString("u            卸载选中 Host 的挂载点（需确认）\n")
-	b.WriteString("SSH 退出后   询问继续挂载还是卸载（auto_unmount 开启时自动卸载）\n")
-	b.WriteString("s / p / x    设置 / 保存密码 / 删除已保存密码\n")
-	b.WriteString("/ / r / q    模糊搜索 / 重新加载 / 退出\n")
-	b.WriteString("?            本帮助\n\n")
+	b.WriteString("导航      ↑/↓ 或 j/k · PgUp/PgDn · g/G 首尾\n")
+	b.WriteString("连接      Enter 默认动作（当前: " + settingChoice(m.settings.DefaultAction) + "）· c 直接连接 · m 挂载并连接\n")
+	b.WriteString("Host      e 编辑 · a 新建（n 亦可）· d 删除（需确认）\n")
+	b.WriteString("挂载      u 卸载选中 Host 的挂载点（需确认）\n")
+	b.WriteString("密钥      p 设置密钥（将公钥添加到选中的远程账户）\n")
+	b.WriteString("界面      / 模糊搜索 · r 重载 · s 设置 · ? 帮助 · q / Ctrl+C 退出\n")
+	b.WriteString("确认      设置密钥、删除和卸载需按 y；保存按 Enter 或 y；Esc/n 取消\n")
+	b.WriteString("SSH 退出后询问继续保留挂载还是卸载（auto_unmount 开启时自动卸载）\n\n")
 	b.WriteString(styleTitle.Render("安全") + "\n")
-	b.WriteString("• 密码只保存在操作系统钥匙串，service=betterSSH\n")
-	b.WriteString("• AskPass 环境变量只传 keyring key，不传密码\n")
-	b.WriteString("• 不调用 sshpass，不将密码放入 argv/env/config/log\n")
+	b.WriteString("• SSH 连接和挂载仅使用公钥认证。设置密钥时按 OpenSSH 提示完成认证。\n")
+	b.WriteString("• 每次设置都生成以 HostName 命名的新密钥，验证后更新 IdentityFile，保留旧授权。\n")
 	b.WriteString("• config 写回前自动生成 config.bak，并用原子替换\n")
 	b.WriteString("• 删除、覆盖、卸载均需二次确认\n\n")
 	b.WriteString(styleTitle.Render("依赖与限制") + "\n")
@@ -506,11 +470,6 @@ func (m *Model) helpView() string {
 		for _, p := range m.deps.Problems {
 			b.WriteString(styleErr.Render("• "+p) + "\n")
 		}
-	}
-	if m.askPassSupported {
-		b.WriteString(styleOK.Render("• AskPass 可用（"+shortVersion(m.sshVersion)+"）") + "\n")
-	} else {
-		b.WriteString(styleErr.Render("• AskPass 不可用（需要 OpenSSH 8.4+），密码将回退到终端输入") + "\n")
 	}
 	b.WriteString("• Include 引入的 Host 不会列出/编辑；Match 与未知字段原样保留\n")
 	b.WriteString("• 终端通常无法区分 Ctrl+M 与 Enter；若需强制挂载请用 m\n")
@@ -587,16 +546,6 @@ func checkBox(v bool) string {
 		return "[x] 开启"
 	}
 	return "[ ] 关闭"
-}
-
-func shortVersion(v string) string {
-	if i := strings.IndexByte(v, ','); i >= 0 {
-		v = v[:i]
-	}
-	if v == "" {
-		return "OpenSSH"
-	}
-	return v
 }
 
 func padCell(s string, w int) string {
