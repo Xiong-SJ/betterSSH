@@ -2,51 +2,26 @@
 package main
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
-	"strings"
 	"text/tabwriter"
-	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 
 	"betterSSH/internal/config"
-	"betterSSH/internal/keyring"
 	"betterSSH/internal/mount"
 	"betterSSH/internal/settings"
-	sshutil "betterSSH/internal/ssh"
 	"betterSSH/internal/tui"
 	"betterSSH/internal/version"
 )
-
-// passwordStore is injectable for the AskPass dispatch tests. Production builds
-// always use the operating system keyring.
-var passwordStore keyring.Store = keyring.System{}
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }
 
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
-	// This check must come before flag parsing: OpenSSH passes the prompt as an
-	// argument and the helper must only print the password to stdout.
-	if sshutil.IsAskPassMode(os.Getenv) || (len(args) > 0 && args[0] == "askpass") {
-		prompt := args
-		if len(prompt) > 0 && prompt[0] == "askpass" {
-			prompt = prompt[1:]
-		}
-		if err := sshutil.RunAskPass(os.Getenv, passwordStore, strings.Join(prompt, " "), stdout); err != nil {
-			// Deliberately generic: never include keyring details or secrets.
-			fmt.Fprintln(stderr, "betterSSH askpass: request failed")
-			return 1
-		}
-		return 0
-	}
-
 	if len(args) > 0 {
 		switch args[0] {
 		case "-h", "--help", "help":
@@ -59,6 +34,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return cmdList(args[1:], stdout, stderr)
 		case "show", "get":
 			return cmdShow(args[1:], stdin, stdout, stderr)
+		case "setup-key":
+			return cmdSetupKey(args[1:], stdin, stdout, stderr)
 		case "connect", "ssh":
 			return cmdConnect(args[1:], stdin, stdout, stderr)
 		case "mount":
@@ -91,22 +68,10 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	executable, _ := os.Executable()
-	if executable != "" {
-		executable, _ = filepath.Abs(executable)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	sshVersion, askPassSupported, _ := sshutil.AskPassSupport(ctx, "ssh")
-	cancel()
-
 	model, err := tui.New(tui.Options{
-		ConfigPath:       configPath,
-		SettingsPath:     settingsPath,
-		Executable:       executable,
-		Store:            passwordStore,
-		AskPassSupported: askPassSupported,
-		SSHVersion:       sshVersion,
-		Dependencies:     mount.CheckDependencies(),
+		ConfigPath:   configPath,
+		SettingsPath: settingsPath,
+		Dependencies: mount.CheckDependencies(),
 	})
 	if err != nil {
 		fmt.Fprintln(stderr, "betterSSH:", err)
@@ -153,6 +118,7 @@ Usage:
   betterSSH tui                     Start the TUI explicitly
   betterSSH list                    Print configured Hosts
   betterSSH show <alias>            Show resolved fields and mount state
+  betterSSH setup-key <alias> [--yes]  Install your public key on a POSIX host
   betterSSH connect <alias>         Connect (default action from settings)
   betterSSH mount <alias>           Mount with sshfs and keep it mounted
   betterSSH unmount <alias>         Unmount (confirmation unless --yes)
@@ -163,6 +129,7 @@ Usage:
   betterSSH help                    Show this help
 
 Quick connect examples:
+  betterSSH setup-key prod
   betterSSH connect prod --mount --unmount-after
   betterSSH connect prod --no-mount
   betterSSH mount prod --remote /srv/app --mountpoint ~/mnt/prod
@@ -176,13 +143,10 @@ Connection environment:
   ssh runs with TERM from settings (default xterm-256color).
 
 Safety:
-  edit/remove/unmount ask for confirmation; add --yes for scripts.
+  edit/remove/unmount/setup-key ask for confirmation. Use --yes to skip it.
   config writes back up to config.bak and rejects concurrent changes.
-  Passwords are not accepted as CLI flags; use the TUI to save them.
-  Passwords remain only in the OS keyring (service "betterSSH").
-  No sshpass; no password in argv, environment, config files, logs, or database.
-
-AskPass helper mode (used internally by OpenSSH):
-  SSH_ENHANCED_ASKPASS=1 SSH_ENHANCED_ASKPASS_KEY=<key> betterSSH askpass
+  Connect and mount use public-key authentication only.
+  setup-key generates a fresh key named for HostName each time, updates
+  IdentityFile after verification, and keeps previous keys and grants.
 `)
 }

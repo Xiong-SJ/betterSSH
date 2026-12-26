@@ -4,10 +4,10 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
-	"betterSSH/internal/keyring"
 	"betterSSH/internal/settings"
 )
 
@@ -22,9 +22,6 @@ func TestRunVersionAndHelp(t *testing.T) {
 	out.Reset()
 	if code := run([]string{"help"}, strings.NewReader(""), &out, &errOut); code != 0 {
 		t.Fatalf("help exit = %d", code)
-	}
-	if !strings.Contains(out.String(), "SSH_ENHANCED_ASKPASS") || !strings.Contains(out.String(), "sshpass") {
-		t.Fatalf("help output missing security docs")
 	}
 	if !strings.Contains(out.String(), "betterSSH connect") || !strings.Contains(out.String(), "betterSSH mount") {
 		t.Fatalf("help output missing CLI examples")
@@ -64,64 +61,12 @@ func TestRunUnknownCommand(t *testing.T) {
 	}
 }
 
-type fakePasswordStore struct {
-	password string
-	err      error
-}
-
-func (f fakePasswordStore) Set(key, password string) error { return nil }
-func (f fakePasswordStore) Get(key string) (string, error) {
-	if f.err != nil {
-		return "", f.err
-	}
-	return f.password, nil
-}
-func (f fakePasswordStore) Delete(key string) error { return nil }
-
-func TestAskPassDispatch(t *testing.T) {
-	old := passwordStore
-	passwordStore = fakePasswordStore{password: "correct horse battery staple"}
-	defer func() { passwordStore = old }()
-
-	t.Setenv("SSH_ENHANCED_ASKPASS", "1")
-	t.Setenv("SSH_ENHANCED_ASKPASS_KEY", "alice@example.com:22")
-	var out, errOut bytes.Buffer
-	if code := run([]string{"askpass", "alice@example.com's password:"}, strings.NewReader(""), &out, &errOut); code != 0 {
-		t.Fatalf("askpass exit = %d, stderr=%q", code, errOut.String())
-	}
-	if out.String() != "correct horse battery staple\n" {
-		t.Fatalf("askpass stdout = %q", out.String())
-	}
-}
-
-func TestAskPassFailureIsGeneric(t *testing.T) {
-	old := passwordStore
-	passwordStore = fakePasswordStore{err: os.ErrPermission}
-	defer func() { passwordStore = old }()
-
-	t.Setenv("SSH_ENHANCED_ASKPASS", "1")
-	t.Setenv("SSH_ENHANCED_ASKPASS_KEY", "alice@example.com:22")
-	var out, errOut bytes.Buffer
-	if code := run([]string{"askpass"}, strings.NewReader(""), &out, &errOut); code != 1 {
-		t.Fatalf("askpass exit = %d, want 1", code)
-	}
-	if out.Len() != 0 {
-		t.Fatalf("failed askpass leaked stdout: %q", out.String())
-	}
-	if strings.Contains(errOut.String(), "permission") {
-		t.Fatalf("askpass error leaked keyring detail: %q", errOut.String())
-	}
-}
-
 func setupCLIHome(t *testing.T) string {
 	t.Helper()
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
-	oldStore := passwordStore
-	passwordStore = &mapPasswordStore{data: map[string]string{}}
-	t.Cleanup(func() { passwordStore = oldStore })
 	if err := os.MkdirAll(filepath.Join(home, ".ssh"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -165,7 +110,7 @@ func TestCLIAddShowEditRemove(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("show exit=%d err=%s", code, errOut)
 	}
-	for _, want := range []string{"HostName: alpha.example", "User: alice", "Port: 2222", "MountPoint:", "KeyringKey: alice@alpha.example:2222"} {
+	for _, want := range []string{"HostName: alpha.example", "User: alice", "Port: 2222", "MountPoint:"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("show output missing %q:\n%s", want, out)
 		}
@@ -207,12 +152,11 @@ func TestCLIConnectUsesConfiguredTerm(t *testing.T) {
 	binDir := t.TempDir()
 	termFile := filepath.Join(binDir, "term.txt")
 	script := "#!/bin/sh\n" +
-		"if [ \"$1\" = \"-V\" ]; then echo OpenSSH_9.6p1 >&2; exit 0; fi\n" +
 		"printf '%s' \"$TERM\" > \"$TERM_OUT\"\n"
 	if err := os.WriteFile(filepath.Join(binDir, "ssh"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("PATH", binDir)
 	t.Setenv("TERM_OUT", termFile)
 	stPath, err := settings.DefaultPath()
 	if err != nil {
@@ -283,49 +227,86 @@ func TestCLIUsageAndMissingHost(t *testing.T) {
 	}
 }
 
-type mapPasswordStore struct {
-	data map[string]string
-}
-
-func (s *mapPasswordStore) Set(key, password string) error {
-	s.data[key] = password
-	return nil
-}
-
-func (s *mapPasswordStore) Get(key string) (string, error) {
-	v, ok := s.data[key]
-	if !ok {
-		return "", keyring.ErrNotFound
+func TestCLISetupKeyConfirmation(t *testing.T) {
+	setupCLIHome(t)
+	t.Setenv("PATH", t.TempDir())
+	for _, input := range []string{"", "n\n", "maybe\n"} {
+		code, out, errOut := runCLI(input, "setup-key", "alpha")
+		if code != 0 || !strings.Contains(out, "alice@alpha.example:2222") || !strings.Contains(out, "已取消") {
+			t.Fatalf("input=%q code=%d out=%s err=%s", input, code, out, errOut)
+		}
 	}
-	return v, nil
+	for _, args := range [][]string{{"setup-key", "alpha"}, {"setup-key", "alpha", "--yes"}} {
+		input := "y\n"
+		if len(args) == 3 {
+			input = ""
+		}
+		code, out, errOut := runCLI(input, args...)
+		if code != 1 || !strings.Contains(errOut, "设置密钥失败") || strings.Contains(out, "已为 alpha 设置密钥") {
+			t.Fatalf("missing tools args=%v code=%d out=%s err=%s", args, code, out, errOut)
+		}
+	}
 }
 
-func (s *mapPasswordStore) Delete(key string) error {
-	delete(s.data, key)
-	return nil
-}
-
-func TestCLIRemoveDeletesKeyringPassword(t *testing.T) {
+func TestCLISetupKeyReplacesIdentityEachTime(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixtures are not supported on Windows")
+	}
 	path := setupCLIHome(t)
-	store := &mapPasswordStore{data: map[string]string{
-		"alice@alpha.example:2222": "stored-secret",
-	}}
-	oldStore := passwordStore
-	passwordStore = store
-	t.Cleanup(func() { passwordStore = oldStore })
+	bin := t.TempDir()
+	for name, script := range map[string]string{
+		"ssh-keygen": `for arg; do key="$arg"; done
+printf 'fixture' > "$key"
+printf 'ssh-ed25519 AAAA betterSSH\n' > "$key.pub"`,
+		"ssh": `case "$*" in *PreferredAuthentications=publickey*) exit "${VERIFY_EXIT:-0}";; esac`,
+	} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+script+"\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin)
+	var previous string
+	for range 2 {
+		code, out, errOut := runCLI("", "setup-key", "alpha", "--yes")
+		if code != 0 {
+			t.Fatalf("setup-key code=%d out=%s err=%s", code, out, errOut)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := string(data)
+		if strings.Count(text, "IdentityFile ") != 1 || !strings.Contains(text, "LocalForward 8080 localhost:80") {
+			t.Fatalf("unexpected config:\n%s", text)
+		}
+		_, rest, _ := strings.Cut(text, "IdentityFile ")
+		identity := strings.TrimSpace(rest)
+		if !strings.HasSuffix(identity, "/alpha.example") || identity == previous {
+			t.Fatalf("expected a fresh HostName path, got %q after %q", identity, previous)
+		}
+		code, out, errOut = runCLI("", "show", "alpha")
+		if code != 0 || !strings.Contains(out, "IdentityFile: "+identity) {
+			t.Fatalf("show code=%d out=%s err=%s", code, out, errOut)
+		}
+		previous = identity
+	}
+	t.Setenv("VERIFY_EXIT", "255")
+	if code, _, _ := runCLI("", "setup-key", "alpha", "--yes"); code != 1 {
+		t.Fatal("expected verification failure")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || !strings.Contains(string(data), "IdentityFile "+previous) {
+		t.Fatalf("verification failure lost previous identity: %v\n%s", err, data)
+	}
+}
 
-	code, out, errOut := runCLI("", "remove", "alpha", "--yes")
-	if code != 0 {
-		t.Fatalf("remove exit=%d out=%s err=%s", code, out, errOut)
-	}
-	if _, ok := store.data["alice@alpha.example:2222"]; ok {
-		t.Fatal("keyring password was not deleted")
-	}
-	if !strings.Contains(out, "已删除系统钥匙串密码") {
-		t.Fatalf("output missing keyring deletion confirmation: %s", out)
-	}
-	data, _ := os.ReadFile(path)
-	if strings.Contains(string(data), "Host alpha") {
-		t.Fatalf("host was not removed:\n%s", data)
+func TestCLISetupKeyRejectsInvalidTarget(t *testing.T) {
+	setupCLIHome(t)
+	t.Setenv("PATH", t.TempDir())
+	for _, alias := range []string{"missing", "*", "-V"} {
+		code, out, errOut := runCLI("", "setup-key", "--", alias)
+		if code != 1 || out != "" || !strings.Contains(errOut, "Host") {
+			t.Fatalf("alias=%q code=%d out=%s err=%s", alias, code, out, errOut)
+		}
 	}
 }

@@ -6,9 +6,29 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+
+	sshutil "betterSSH/internal/ssh"
 )
 
-// bannerExecCommand prints a short, password-free context line after Bubble
+// setupKeyCommand gives key generation and installation the same terminal.
+type setupKeyCommand struct {
+	alias, hostName, identityFile string
+	index                         int
+	stdin                         io.Reader
+	stdout, stderr                io.Writer
+}
+
+func (c *setupKeyCommand) Run() error {
+	var err error
+	c.identityFile, err = sshutil.SetupKey(c.alias, c.hostName, c.stdin, c.stdout, c.stderr)
+	return err
+}
+
+func (c *setupKeyCommand) SetStdin(r io.Reader)  { c.stdin = r }
+func (c *setupKeyCommand) SetStdout(w io.Writer) { c.stdout = w }
+func (c *setupKeyCommand) SetStderr(w io.Writer) { c.stderr = w }
+
+// bannerExecCommand prints a short context line after Bubble
 // Tea releases the terminal and immediately before an interactive child
 // process starts. This makes the sshfs target visible while mounting and while
 // the native ssh session starts.

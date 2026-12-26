@@ -20,30 +20,28 @@ const (
 	fieldProxyJump
 	fieldAlive
 	fieldExtra
-	fieldPassword
 	hostFieldCount
 )
 
 type hostForm struct {
-	editing      bool
-	index        int
-	inputs       []textinput.Model
-	focus        int
-	savePassword bool
-	err          string
-	inherited    config.ResolvedHost
-	extras       []config.ExtraOption
+	editing   bool
+	index     int
+	inputs    []textinput.Model
+	focus     int
+	err       string
+	inherited config.ResolvedHost
+	extras    []config.ExtraOption
 }
 
 func newHostForm(in config.HostInput, editing bool, index int, inherited config.ResolvedHost, width int) *hostForm {
 	placeholders := []string{
 		"例如: prod-web（空格分隔可多个）", inherited.HostName, inherited.User,
 		fmt.Sprintf("%d", inherited.Port), inherited.IdentityFile, inherited.ProxyJump,
-		inherited.ServerAliveInterval, "按 Enter 编辑额外配置", "输入密码后按 Ctrl+S 启用保存",
+		inherited.ServerAliveInterval, "按 Enter 编辑额外配置",
 	}
 	values := []string{
 		strings.Join(in.Aliases, " "), in.HostName, in.User, in.Port,
-		in.IdentityFile, in.ProxyJump, in.ServerAliveInterval, "", "",
+		in.IdentityFile, in.ProxyJump, in.ServerAliveInterval, "",
 	}
 	f := &hostForm{
 		editing: editing, index: index, inherited: inherited,
@@ -57,10 +55,6 @@ func newHostForm(in config.HostInput, editing bool, index int, inherited config.
 		ti.CharLimit = 512
 		ti.Width = clamp(width-16, 20, 96)
 		ti.SetValue(values[i])
-		if i == fieldPassword {
-			ti.EchoMode = textinput.EchoPassword
-			ti.EchoCharacter = '•'
-		}
 		f.inputs[i] = ti
 	}
 	f.inputs[fieldAlias].Focus()
@@ -91,19 +85,7 @@ func (f *hostForm) setFocus(i int) {
 	}
 }
 
-func (f *hostForm) toggleSavePassword() {
-	f.savePassword = !f.savePassword
-	if !f.savePassword {
-		f.inputs[fieldPassword].SetValue("")
-	}
-}
-
-func (f *hostForm) clearPassword() {
-	f.inputs[fieldPassword].SetValue("")
-	f.savePassword = false
-}
-
-func (f *hostForm) collect() (config.HostInput, string, error) {
+func (f *hostForm) collect() (config.HostInput, error) {
 	in := config.HostInput{
 		Aliases:             strings.Fields(f.inputs[fieldAlias].Value()),
 		HostName:            strings.TrimSpace(f.inputs[fieldHostName].Value()),
@@ -114,17 +96,8 @@ func (f *hostForm) collect() (config.HostInput, string, error) {
 		ServerAliveInterval: strings.TrimSpace(f.inputs[fieldAlive].Value()),
 		Extra:               append([]config.ExtraOption(nil), f.extras...),
 	}
-	if err := config.ValidateInput(&in); err != nil {
-		return in, "", err
-	}
-	password := ""
-	if f.savePassword {
-		password = f.inputs[fieldPassword].Value()
-		if password == "" {
-			return in, "", fmt.Errorf("已启用保存密码，请输入密码")
-		}
-	}
-	return in, password, nil
+	err := config.ValidateInput(&in)
+	return in, err
 }
 
 // extraForm edits the free-form directives of one Host block. Each line is a
@@ -270,35 +243,13 @@ func (f *settingsForm) collect() (settings.Settings, error) {
 	return f.draft, nil
 }
 
-type passwordForm struct {
-	input textinput.Model
-	key   string
-	alias string
-	err   string
-}
-
-func newPasswordForm(alias, key string, width int) *passwordForm {
-	ti := textinput.New()
-	ti.Prompt = ""
-	ti.Placeholder = "输入 SSH 登录密码"
-	ti.EchoMode = textinput.EchoPassword
-	ti.EchoCharacter = '•'
-	ti.CharLimit = 512
-	ti.Width = clamp(width-12, 20, 72)
-	ti.Focus()
-	return &passwordForm{input: ti, key: key, alias: alias}
-}
-
-func (p *passwordForm) clear() { p.input.SetValue("") }
-
 type confirmKind int
 
 const (
 	confirmDeleteHost confirmKind = iota
 	confirmSaveHost
 	confirmUnmount
-	confirmSavePassword
-	confirmDeletePassword
+	confirmSetupKey
 	confirmSaveSettings
 )
 
@@ -307,15 +258,9 @@ type confirmDialog struct {
 	title      string
 	body       string
 	hostIndex  int
-	editing    bool
 	input      config.HostInput
-	password   string
-	key        string
+	setup      *setupKeyCommand
 	mountPoint string
-}
-
-func (c *confirmDialog) clearSecret() {
-	c.password = ""
 }
 
 type errorDialog struct {

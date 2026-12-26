@@ -15,7 +15,6 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"betterSSH/internal/config"
-	"betterSSH/internal/keyring"
 	"betterSSH/internal/mount"
 	"betterSSH/internal/settings"
 	sshutil "betterSSH/internal/ssh"
@@ -44,9 +43,6 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.settingsForm != nil {
 			m.settingsForm.setWidth(m.width)
 		}
-		if m.password != nil {
-			m.password.input.Width = clamp(m.width-12, 20, 72)
-		}
 		m.ensureVisible()
 		return m, nil
 	case preparedConnectMsg:
@@ -60,22 +56,19 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case configCheckedMsg:
 		m.handleConfigChecked(msg)
 		return m, nil
-	case passwordSavedMsg:
+	case keySetupFinishedMsg:
+		m.busy = ""
 		if msg.err != nil {
-			m.setStatus("保存密码失败："+msg.err.Error(), true)
-		} else {
-			m.setStatus("密码已保存到系统钥匙串（service="+keyring.Service+"，key="+msg.key+"）", false)
+			m.showError("设置密钥失败 · "+msg.alias, msg.err.Error(), "检查密钥路径和远程账户权限后，按 p 重试。")
+			return m, nil
 		}
-		return m, nil
-	case passwordDeletedMsg:
-		switch {
-		case msg.err != nil:
-			m.setStatus("删除系统钥匙串密码失败（"+msg.key+"）："+msg.err.Error(), true)
-		case !msg.found:
-			m.setStatus("未发现对应已保存密码（"+msg.key+"）", false)
-		default:
-			m.setStatus("已删除系统钥匙串密码（"+msg.key+"）", false)
+		if err := m.cfg.SaveIdentity(msg.index, msg.identityFile); err != nil {
+			hint := fmt.Sprintf("新私钥：%s。按 r 重新加载后，可按 e 手动填写该路径。", msg.identityFile)
+			m.showError("公钥已安装，但 IdentityFile 保存失败", err.Error(), hint)
+			return m, nil
 		}
+		m.refreshRows(msg.alias)
+		m.setStatus(fmt.Sprintf("已为 %s 设置密钥，IdentityFile = %s，按 c 连接", msg.alias, msg.identityFile), false)
 		return m, nil
 	case tea.KeyMsg:
 		return m.handleKey(msg)
@@ -103,8 +96,6 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.handleExtraKey(msg)
 	case modeSettings:
 		return m.handleSettingsKey(msg)
-	case modePassword:
-		return m.handlePasswordKey(msg)
 	case modeConfirm:
 		return m.handleConfirmKey(msg)
 	case modeError:
@@ -136,12 +127,17 @@ func (m *Model) handleListKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "q":
 		return m, tea.Quit
 	case "enter":
+		if len(m.rows) == 0 {
+			return m.openHostForm(true)
+		}
 		return m.startConnect(m.settings.DefaultAction == settings.ActionMountConnect)
+	case "c":
+		return m.startConnect(false)
 	case "m", "M", "ctrl+m":
 		return m.startConnect(true)
 	case "e":
 		return m.openHostForm(false)
-	case "n":
+	case "a", "n":
 		return m.openHostForm(true)
 	case "d":
 		return m.confirmDeleteHost()
@@ -151,9 +147,7 @@ func (m *Model) handleListKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.openSettings()
 		return m, nil
 	case "p":
-		return m.openPasswordForm()
-	case "x":
-		return m.confirmDeletePassword()
+		return m.confirmSetupKey()
 	case "/":
 		m.mode = modeSearch
 		return m, m.search.Focus()
@@ -224,7 +218,6 @@ func (m *Model) handleHostFormKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 	switch msg.String() {
 	case "esc":
-		f.clearPassword()
 		m.form = nil
 		m.mode = modeList
 		return m, nil
@@ -234,47 +227,32 @@ func (m *Model) handleHostFormKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "shift+tab", "up":
 		f.setFocus(f.focus - 1)
 		return m, nil
-	case "ctrl+s":
-		f.toggleSavePassword()
-		if f.savePassword {
-			f.setFocus(fieldPassword)
-		}
-		f.err = ""
-		return m, nil
 	case "enter":
 		if f.focus == fieldExtra {
 			m.openExtraEditor()
 			return m, nil
 		}
-		in, password, err := f.collect()
+		in, err := f.collect()
 		if err != nil {
 			f.err = err.Error()
 			return m, nil
 		}
 		if f.editing {
 			body := fmt.Sprintf("将覆盖 Host %s 的常用字段，保留未知字段和注释，并在写入前生成 config.bak。", strings.Join(in.Aliases, " "))
-			if password != "" {
-				body += "\n\n密码将同时写入系统钥匙串（可能覆盖该目标已保存的密码）。"
-			}
 			m.confirm = &confirmDialog{
 				kind:      confirmSaveHost,
 				title:     "覆盖 Host 配置？",
 				body:      body,
 				hostIndex: f.index,
-				editing:   true,
 				input:     in,
-				password:  password,
 			}
 			m.mode = modeConfirm
 			return m, nil
 		}
-		return m, m.saveHost(false, 0, in, password)
+		return m, m.saveHost(false, 0, in)
 	}
 	if f.focus == fieldExtra {
 		return m, nil
-	}
-	if f.focus == fieldPassword && !f.savePassword && msg.Type == tea.KeyRunes {
-		f.savePassword = true
 	}
 	var cmd tea.Cmd
 	f.inputs[f.focus], cmd = f.inputs[f.focus].Update(msg)
@@ -384,40 +362,6 @@ func (m *Model) handleSettingsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
-func (m *Model) handlePasswordKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	p := m.password
-	if p == nil {
-		m.mode = modeList
-		return m, nil
-	}
-	switch msg.String() {
-	case "esc":
-		p.clear()
-		m.password = nil
-		m.mode = modeList
-		return m, nil
-	case "enter":
-		password := p.input.Value()
-		if password == "" {
-			p.err = "密码不能为空"
-			return m, nil
-		}
-		m.confirm = &confirmDialog{
-			kind:     confirmSavePassword,
-			title:    "保存密码到系统钥匙串？",
-			body:     fmt.Sprintf("service=%s\nkey=%s\n\n密码只写入操作系统钥匙串，不写入配置、日志或环境变量。", keyring.Service, p.key),
-			key:      p.key,
-			password: password,
-		}
-		m.mode = modeConfirm
-		return m, nil
-	}
-	var cmd tea.Cmd
-	p.input, cmd = p.input.Update(msg)
-	p.err = ""
-	return m, cmd
-}
-
 func (m *Model) handleConfirmKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	c := m.confirm
 	if c == nil {
@@ -426,7 +370,6 @@ func (m *Model) handleConfirmKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 	switch msg.String() {
 	case "n", "N", "esc":
-		c.clearSecret()
 		m.confirm = nil
 		if c.kind == confirmSaveHost {
 			m.mode = modeHostForm
@@ -436,40 +379,37 @@ func (m *Model) handleConfirmKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.mode = modeList
 		}
 		return m, nil
-	case "y", "Y", "enter":
-		m.confirm = nil
-		return m.executeConfirm(c)
+	case "enter":
+		if c.kind != confirmSaveHost && c.kind != confirmSaveSettings {
+			return m, nil
+		}
+	case "y", "Y":
+	default:
+		return m, nil
 	}
-	return m, nil
+	m.confirm = nil
+	return m.executeConfirm(c)
 }
 
 func (m *Model) executeConfirm(c *confirmDialog) (tea.Model, tea.Cmd) {
 	switch c.kind {
 	case confirmDeleteHost:
 		m.mode = modeList
-		return m, m.deleteHost(c.hostIndex)
+		m.deleteHost(c.hostIndex)
+		return m, nil
 	case confirmSaveHost:
-		password := c.password
-		c.clearSecret()
-		return m, m.saveHost(c.editing, c.hostIndex, c.input, password)
+		return m, m.saveHost(true, c.hostIndex, c.input)
 	case confirmUnmount:
 		m.mode = modeList
 		m.busy = "卸载中..."
 		return m, m.unmountCmd(c.mountPoint, nil, false)
-	case confirmSavePassword:
+	case confirmSetupKey:
 		m.mode = modeList
-		if m.password != nil {
-			m.password.clear()
-			m.password = nil
-		}
-		password := c.password
-		c.clearSecret()
-		m.setStatus("正在保存密码到系统钥匙串...", false)
-		return m, m.storePasswordCmd(c.key, password)
-	case confirmDeletePassword:
-		m.mode = modeList
-		m.setStatus("正在删除已保存密码...", false)
-		return m, m.deletePasswordCmd(c.key)
+		setup := c.setup
+		m.busy = "正在为 " + setup.alias + " 设置密钥..."
+		return m, tea.Exec(setup, func(err error) tea.Msg {
+			return keySetupFinishedMsg{alias: setup.alias, index: setup.index, identityFile: setup.identityFile, err: err}
+		})
 	case confirmSaveSettings:
 		m.saveSettings()
 		return m, nil
@@ -523,7 +463,7 @@ func (m *Model) handleMountExistsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.mountExists = nil
 		m.mode = modeList
 		m.setStatus("已取消", false)
-	case "c":
+	case "enter", "c":
 		prep := e.prep
 		m.mountExists = nil
 		m.mode = modeList
@@ -553,9 +493,6 @@ func (m *Model) handlePrepared(msg preparedConnectMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	prep := msg.prep
-	if prep.AskPassWarn != "" {
-		m.setStatus(prep.AskPassWarn, true)
-	}
 	if !prep.WantMount {
 		return m, m.launchSSH(prep)
 	}
@@ -662,22 +599,41 @@ func (m *Model) handleUnmounted(msg unmountedMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m *Model) startConnect(wantMount bool) (tea.Model, tea.Cmd) {
+func (m *Model) selectedSSHTarget() (hostRow, bool) {
 	row, ok := m.selectedRow()
-	if !ok {
+	switch {
+	case !ok:
 		m.setStatus("没有可连接的 Host", true)
-		return m, nil
-	}
-	if row.ResolveErr != nil {
+	case row.ResolveErr != nil:
 		m.showError("无法解析 Host", row.ResolveErr.Error(), "按 e 修正配置后重试。")
-		return m, nil
-	}
-	if strings.HasPrefix(row.Alias, "-") {
+	case strings.HasPrefix(row.Alias, "-"):
 		m.showError("Host 别名不安全", "别名不能以 '-' 开头，否则可能被 ssh 当作命令行选项。", "按 e 修改别名为普通主机名后重试。")
+	case m.deps.SSH == "":
+		m.showError("缺少 ssh", "OpenSSH 客户端未安装或不在 PATH 中。", "Linux: 安装 openssh-client；macOS: 系统自带 /usr/bin/ssh。")
+	default:
+		return row, true
+	}
+	return hostRow{}, false
+}
+
+func (m *Model) confirmSetupKey() (tea.Model, tea.Cmd) {
+	row, ok := m.selectedSSHTarget()
+	if !ok {
 		return m, nil
 	}
-	if m.deps.SSH == "" {
-		m.showError("缺少 ssh", "OpenSSH 客户端未安装或不在 PATH 中。", "Linux: 安装 openssh-client；macOS: 系统自带 /usr/bin/ssh。")
+	m.confirm = &confirmDialog{
+		kind:  confirmSetupKey,
+		title: "设置密钥 · " + row.Alias,
+		body:  fmt.Sprintf("目标：%s@%s:%d\n每次生成一对新密钥，以 HostName 命名。\n公钥会追加到远端 ~/.ssh/authorized_keys。\n验证后更新 IdentityFile，保留旧密钥和旧授权。", row.User, row.HostName, row.Port),
+		setup: &setupKeyCommand{alias: row.Alias, index: row.Index, hostName: row.HostName},
+	}
+	m.mode = modeConfirm
+	return m, nil
+}
+
+func (m *Model) startConnect(wantMount bool) (tea.Model, tea.Cmd) {
+	row, ok := m.selectedSSHTarget()
+	if !ok {
 		return m, nil
 	}
 	m.busy = "准备连接 " + row.Alias + "..."
@@ -687,9 +643,6 @@ func (m *Model) startConnect(wantMount bool) (tea.Model, tea.Cmd) {
 func (m *Model) prepareConnectionCmd(index int, wantMount bool) tea.Cmd {
 	cfg := m.cfg
 	st := m.settings
-	store := m.Store
-	exe := m.Executable
-	askPassSupported := m.askPassSupported
 	return func() tea.Msg {
 		resolved, err := cfg.Resolve(index)
 		if err != nil {
@@ -721,19 +674,6 @@ func (m *Model) prepareConnectionCmd(index int, wantMount bool) tea.Cmd {
 				return preparedConnectMsg{prep: prep, err: fmt.Errorf("检查挂载状态: %w", err)}
 			}
 		}
-		key := keyring.Key(resolved.User, resolved.HostName, resolved.Port)
-		if _, err := store.Get(key); err == nil {
-			if askPassSupported && exe != "" {
-				prep.AskPass = true
-				prep.AskPassKey = key
-			} else if exe == "" {
-				prep.AskPassWarn = "无法确定当前可执行文件路径，已回退到终端交互输入密码"
-			} else {
-				prep.AskPassWarn = "已保存密码，但当前 OpenSSH 不支持 SSH_ASKPASS_REQUIRE=force；已回退到终端交互输入密码"
-			}
-		} else if !errors.Is(err, keyring.ErrNotFound) {
-			prep.AskPassWarn = "读取系统钥匙串失败，将回退到终端交互输入密码"
-		}
 		return preparedConnectMsg{prep: prep, mounted: mounted}
 	}
 }
@@ -755,14 +695,6 @@ func (m *Model) launchMount(prep connectPrep) tea.Cmd {
 		m.showMountSetupFailure(prep, fmt.Errorf("无法构造 sshfs 命令：%w", err))
 		return nil
 	}
-	if prep.AskPass {
-		if err := sshutil.ApplyAskPass(cmd, m.Executable, prep.AskPassKey); err != nil {
-			cmd.Env = sshutil.WithoutAskPass(os.Environ())
-			m.setStatus("AskPass 启动失败，回退到终端输入密码", true)
-		}
-	} else {
-		cmd.Env = sshutil.WithoutAskPass(os.Environ())
-	}
 	var captured bytes.Buffer
 	cmd.Stdout = io.MultiWriter(os.Stdout, &captured)
 	cmd.Stderr = io.MultiWriter(os.Stderr, &captured)
@@ -776,14 +708,6 @@ func (m *Model) launchMount(prep connectPrep) tea.Cmd {
 
 func (m *Model) launchSSH(prep connectPrep) tea.Cmd {
 	cmd := sshutil.BuildSSH(prep.Alias)
-	if prep.AskPass {
-		if err := sshutil.ApplyAskPass(cmd, m.Executable, prep.AskPassKey); err != nil {
-			cmd.Env = sshutil.WithoutAskPass(os.Environ())
-			m.setStatus("AskPass 启动失败，回退到终端输入密码", true)
-		}
-	} else {
-		cmd.Env = sshutil.WithoutAskPass(os.Environ())
-	}
 	cmd.Env = sshutil.WithTerm(cmd.Env, m.settings.TermOrDefault())
 	m.busy = "连接 " + prep.Alias + "..."
 	banner := ""
@@ -802,29 +726,6 @@ func remoteTarget(prep connectPrep) string {
 		target = prep.User + "@" + target
 	}
 	return target
-}
-
-func (m *Model) storePasswordCmd(key, password string) tea.Cmd {
-	store := m.Store
-	return func() tea.Msg {
-		err := store.Set(key, password)
-		return passwordSavedMsg{key: key, err: err}
-	}
-}
-
-func (m *Model) deletePasswordCmd(key string) tea.Cmd {
-	store := m.Store
-	return func() tea.Msg {
-		_, err := store.Get(key)
-		if errors.Is(err, keyring.ErrNotFound) {
-			return passwordDeletedMsg{key: key, found: false}
-		}
-		if err != nil {
-			return passwordDeletedMsg{key: key, found: true, err: err}
-		}
-		err = store.Delete(key)
-		return passwordDeletedMsg{key: key, found: true, err: err}
-	}
 }
 
 func (m *Model) unmountCmd(path string, prep *connectPrep, remount bool) tea.Cmd {
@@ -860,7 +761,7 @@ func (m *Model) openHostForm(forceNew bool) (tea.Model, tea.Cmd) {
 	return m, textInputBlink()
 }
 
-func (m *Model) saveHost(editing bool, index int, in config.HostInput, password string) tea.Cmd {
+func (m *Model) saveHost(editing bool, index int, in config.HostInput) tea.Cmd {
 	existed := false
 	if _, err := os.Stat(m.ConfigPath); err == nil {
 		existed = true
@@ -884,9 +785,6 @@ func (m *Model) saveHost(editing bool, index int, in config.HostInput, password 
 		// The in-memory block indexes are no longer trustworthy (the file may
 		// have changed on disk). Drop the form and force a reload rather than
 		// risking a later write against the wrong Host block.
-		if m.form != nil {
-			m.form.clearPassword()
-		}
 		m.form = nil
 		if cfg, loadErr := config.Load(m.ConfigPath); loadErr == nil {
 			m.cfg = cfg
@@ -903,9 +801,6 @@ func (m *Model) saveHost(editing bool, index int, in config.HostInput, password 
 	alias := config.PrimaryAlias(in.Aliases)
 	cfg, err := config.Load(m.ConfigPath)
 	if err != nil {
-		if m.form != nil {
-			m.form.clearPassword()
-		}
 		m.form = nil
 		m.mode = modeList
 		m.showError("重新加载配置失败", err.Error(), "文件已经写入，请按 r 重试。")
@@ -913,64 +808,20 @@ func (m *Model) saveHost(editing bool, index int, in config.HostInput, password 
 	}
 	m.cfg = cfg
 	m.refreshRows(alias)
-	if m.form != nil {
-		m.form.clearPassword()
-	}
 	m.form = nil
 	m.mode = modeList
 
 	backupPath := m.cfg.BackupPath()
-	key := ""
-	if password != "" {
-		if rowIdx := findConfigIndex(m.cfg, in.Aliases); rowIdx >= 0 {
-			if resolved, err := m.cfg.Resolve(rowIdx); err == nil {
-				key = keyring.Key(resolved.User, resolved.HostName, resolved.Port)
-			}
-		}
-	}
 	msg := "已保存 Host " + alias
 	if existed {
 		msg += "；备份 " + displayPath(backupPath)
 	}
-	pending := msg + "，正在校验配置..."
-	if password != "" {
-		if key == "" {
-			pending = msg + "，但无法定位密码 key，密码未保存；正在校验配置..."
-		} else {
-			pending = msg + "，正在校验配置并保存密码..."
-		}
-	}
-	m.setStatus(pending, password != "" && key == "")
-	return m.configCheckCmd(alias, existed, backupPath, key, password)
-}
-
-// configCheckCmd validates the written file with `ssh -G` and stores the
-// password for the same save. Both are external side effects and therefore run
-// off the Update goroutine.
-func (m *Model) configCheckCmd(alias string, existed bool, backupPath, key, password string) tea.Cmd {
+	m.setStatus(msg+"，正在校验配置...", false)
 	configPath := m.ConfigPath
-	store := m.Store
 	checkFn := m.checkConfig
-	hadPassword := password != ""
 	return func() tea.Msg {
 		passed, check := checkFn(configPath, alias)
-		msg := configCheckedMsg{
-			alias:       alias,
-			existed:     existed,
-			backupPath:  backupPath,
-			passed:      passed,
-			check:       check,
-			hadPassword: hadPassword,
-			passwordKey: key,
-		}
-		if hadPassword && key != "" {
-			if err := store.Set(key, password); err != nil {
-				msg.passwordErr = err
-			} else {
-				msg.passwordSet = true
-			}
-		}
-		return msg
+		return configCheckedMsg{alias: alias, existed: existed, backupPath: backupPath, passed: passed, check: check}
 	}
 }
 
@@ -997,37 +848,16 @@ func (m *Model) handleConfigChecked(c configCheckedMsg) {
 	if c.existed {
 		status += "；备份 " + displayPath(c.backupPath)
 	}
-	status += "；" + c.check
-	passwordNote := ""
-	if c.hadPassword {
-		switch {
-		case c.passwordSet:
-			passwordNote = "密码已保存到系统钥匙串"
-		case c.passwordErr != nil:
-			passwordNote = "保存密码失败：" + c.passwordErr.Error()
-		default:
-			passwordNote = "无法定位密码 key，密码未保存"
-		}
-		status += "；" + passwordNote
-	}
-	isErr := !c.passed || (c.hadPassword && !c.passwordSet)
 	if !c.passed {
-		body := c.check
-		if passwordNote != "" {
-			body += "\n\n" + passwordNote
-		}
 		hint := "配置已写入。"
 		if c.existed {
 			hint += "写前备份位于 " + displayPath(c.backupPath) + "。"
 		}
 		hint += "关闭后按 e 修正并重试。"
-		if c.passwordSet {
-			hint += " 密码已保存在系统钥匙串。"
-		}
-		m.showError("配置已保存，但 OpenSSH 校验失败", body, hint)
+		m.showError("配置已保存，但 OpenSSH 校验失败", c.check, hint)
 		return
 	}
-	m.setStatus(status, isErr)
+	m.setStatus(status+"；"+c.check, false)
 }
 
 func (m *Model) openSettings() {
@@ -1073,25 +903,18 @@ func (m *Model) confirmDeleteHost() (tea.Model, tea.Cmd) {
 	m.confirm = &confirmDialog{
 		kind:      confirmDeleteHost,
 		title:     "删除 Host？",
-		body:      fmt.Sprintf("将从 %s 删除 Host %s 及其字段，并自动删除对应的系统钥匙串密码。\n注释、空行和其他 Host 会保留；写入前生成 config.bak。\n\n此操作不可撤销。", displayPath(m.ConfigPath), row.Alias),
+		body:      fmt.Sprintf("将从 %s 删除 Host %s 及其字段。\n注释、空行和其他 Host 会保留；写入前生成 config.bak。\n\n此操作不可撤销。", displayPath(m.ConfigPath), row.Alias),
 		hostIndex: row.Index,
 	}
 	m.mode = modeConfirm
 	return m, nil
 }
 
-func (m *Model) deleteHost(index int) tea.Cmd {
-	alias := ""
-	key := ""
-	if index >= 0 && index < len(m.cfg.Hosts) {
-		alias = m.cfg.Hosts[index].PrimaryAlias()
-		if resolved, err := m.cfg.Resolve(index); err == nil {
-			key = keyring.Key(resolved.User, resolved.HostName, resolved.Port)
-		}
-	}
+func (m *Model) deleteHost(index int) {
+	alias := m.cfg.Hosts[index].PrimaryAlias()
 	if err := m.cfg.DeleteHost(index); err != nil {
 		m.showError("删除 Host 失败", err.Error(), "按 r 重新加载后重试。")
-		return nil
+		return
 	}
 	if err := m.cfg.Save(); err != nil {
 		if cfg, loadErr := config.Load(m.ConfigPath); loadErr == nil {
@@ -1099,15 +922,10 @@ func (m *Model) deleteHost(index int) tea.Cmd {
 			m.refreshRows("")
 		}
 		m.showError("写入配置失败", err.Error(), "原文件未被覆盖，请检查权限后重试。")
-		return nil
+		return
 	}
 	m.refreshRows("")
-	if key == "" {
-		m.setStatus("已删除 Host "+alias+"；无法解析目标，钥匙串密码未自动删除", true)
-		return nil
-	}
-	m.setStatus("已删除 Host "+alias+"；正在删除对应系统钥匙串密码...", false)
-	return m.deletePasswordCmd(key)
+	m.setStatus("已删除 Host "+alias, false)
 }
 
 func (m *Model) confirmUnmount() (tea.Model, tea.Cmd) {
@@ -1135,43 +953,6 @@ func (m *Model) confirmUnmount() (tea.Model, tea.Cmd) {
 		title:      "卸载挂载点？",
 		body:       fmt.Sprintf("将卸载 %s。\n\n请先关闭占用该目录的程序。", displayPath(path)),
 		mountPoint: path,
-	}
-	m.mode = modeConfirm
-	return m, nil
-}
-
-func (m *Model) openPasswordForm() (tea.Model, tea.Cmd) {
-	row, ok := m.selectedRow()
-	if !ok {
-		return m, nil
-	}
-	resolved, err := m.cfg.Resolve(row.Index)
-	if err != nil {
-		m.showError("无法解析 Host", err.Error(), "修复 Host 后重试。")
-		return m, nil
-	}
-	key := keyring.Key(resolved.User, resolved.HostName, resolved.Port)
-	m.password = newPasswordForm(resolved.Alias, key, m.width)
-	m.mode = modePassword
-	return m, nil
-}
-
-func (m *Model) confirmDeletePassword() (tea.Model, tea.Cmd) {
-	row, ok := m.selectedRow()
-	if !ok {
-		return m, nil
-	}
-	resolved, err := m.cfg.Resolve(row.Index)
-	if err != nil {
-		m.showError("无法解析 Host", err.Error(), "修复 Host 后重试。")
-		return m, nil
-	}
-	key := keyring.Key(resolved.User, resolved.HostName, resolved.Port)
-	m.confirm = &confirmDialog{
-		kind:  confirmDeletePassword,
-		title: "删除已保存的密码？",
-		body:  fmt.Sprintf("将从系统钥匙串删除：\nservice=%s\nkey=%s\n\n此操作不可撤销。", keyring.Service, key),
-		key:   key,
 	}
 	m.mode = modeConfirm
 	return m, nil
@@ -1219,27 +1000,8 @@ func (m *Model) forwardInput(msg tea.Msg) tea.Cmd {
 				m.settingsForm.term, cmd = m.settingsForm.term.Update(msg)
 			}
 		}
-	case modePassword:
-		if m.password != nil {
-			m.password.input, cmd = m.password.input.Update(msg)
-		}
 	}
 	return cmd
-}
-
-func findConfigIndex(f *config.File, aliases []string) int {
-	want := map[string]bool{}
-	for _, a := range aliases {
-		want[a] = true
-	}
-	for i, h := range f.Hosts {
-		for _, a := range h.Aliases {
-			if want[a] {
-				return i
-			}
-		}
-	}
-	return -1
 }
 
 func mountFailureMessage(err error, output string, mounted bool, deps mount.DependencyReport) string {
@@ -1253,7 +1015,7 @@ func mountFailureMessage(err error, output string, mounted bool, deps mount.Depe
 	lower := strings.ToLower(output)
 	switch {
 	case strings.Contains(lower, "permission denied"):
-		parts = append(parts, "认证或远程路径权限不足。可按 r 改用远程目录 ~ 重试；也可以在设置中修改 remote_path，或为当前用户开放该目录权限。")
+		parts = append(parts, "公钥认证失败或远程路径权限不足。可返回列表按 p 设置密钥，或按 r 改用远程目录 ~ 重试。")
 	case strings.Contains(lower, "host key verification failed"):
 		parts = append(parts, "主机密钥校验失败，请先用 ssh 手动连接并确认 known_hosts。")
 	case strings.Contains(lower, "fusermount") || strings.Contains(lower, "fuse"):

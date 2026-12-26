@@ -3,4 +3,4 @@ package version
 
 // Version is overridable at build time with
 // -ldflags "-X betterSSH/internal/version.Version=x.y.z".
-var Version = "0.1.0"
+var Version = "v0.3.0"

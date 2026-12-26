@@ -3,12 +3,13 @@
 **English** | [中文](README.md)
 
 [![Go Version](https://img.shields.io/badge/Go-1.22%2B-00ADD8?logo=go&logoColor=white)](#dependencies)
-[![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS-2E7D32)](#dependencies)
+[![Release](https://img.shields.io/badge/release-v0.3.0-blue)](https://github.com/Xiong-SJ/betterSSH/releases/tag/v0.3.0)
+[![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows%20%28beta%29-2E7D32)](#dependencies)
 [![TUI](https://img.shields.io/badge/TUI-Bubble%20Tea-7D4CDB)](https://github.com/charmbracelet/bubbletea)
 
-`betterSSH` is a legitimate, safety-first SSH connection and config manager. It treats `~/.ssh/config` as the single source of truth for hosts, ships both a TUI and a CLI, and supports fuzzy search, block-level non-destructive editing, sshfs mounts followed by the native `ssh` client, and password autofill via the OS keyring plus OpenSSH AskPass.
+`betterSSH` manages hosts in `~/.ssh/config` through a TUI and CLI. It supports fuzzy search, block-level editing, SSH key setup, and sshfs mounts. Connections use the system OpenSSH client.
 
-It does **not** implement the SSH protocol, call `sshpass`, or provide brute-force, unauthorized-access, or any other offensive capability.
+> **Upgrading from v0.2.x to v0.3.0** — Connections and mounts now require public-key authentication. If your key already works, press `c` to connect. If you previously used a password, press `p` to set up a key and follow the initial OpenSSH prompts. Each confirmation generates a fresh key and keeps existing grants. Passwords in your system credential manager remain untouched.
 
 > All hostnames, usernames, IPs, and paths in this document are fictitious examples (`example.com`, `alice`) and do not correspond to any real environment. Re-check your screenshots and samples before publishing to GitHub.
 
@@ -24,16 +25,16 @@ It does **not** implement the SSH protocol, call `sshpass`, or provide brute-for
 ## Features
 
 - List, fuzzy-search, create, edit, and delete hosts in `~/.ssh/config`.
-- Deleting a host also deletes its password from the OS keyring.
+- Press `p` to install a public key and verify login for the selected host.
 - Writes are block-level updates that preserve comments, blank lines, ordering, unknown fields, and unmanaged fields.
 - Before every write, a `config.bak` backup is created; the config is replaced atomically via a temp file in the same directory, and concurrent external modifications are rejected.
 - Edit common fields: `HostName`, `User`, `Port`, `IdentityFile`, `ProxyJump`, `ServerAliveInterval`.
 - The edit form includes an **extra options** editor for arbitrary OpenSSH directives, one per line (e.g. `Compression yes`, `LocalForward 8080 localhost:80`). After saving, the config is validated with `ssh -G`; on failure a dialog is shown and `config.bak` is kept.
 - Injects the configured default `TERM` (default `xterm-256color`, editable in settings) into SSH sessions; an existing `TERM` is replaced, never duplicated.
 - The main view shows the selected host's local mount point and remote path.
-- Mounts with sshfs, then launches native `ssh <alias>`; supports strict mount mode, handling of existing mounts, and manual/automatic unmount.
+- Mounts with sshfs, then launches native `ssh -o PreferredAuthentications=publickey -- <alias>`; supports strict mount mode, handling of existing mounts, and manual/automatic unmount.
 - After SSH exits, asks whether to keep the mount or unmount and release it; can be automated via settings.
-- Passwords are stored only in the OS keyring and autofilled at connect time through OpenSSH AskPass.
+- Connections and mounts use public-key authentication, with support for `ssh-agent`.
 - Every host-key confirmation from OpenSSH (first connection, missing `known_hosts` entry, key acceptance, etc.) is shown on the controlling terminal for the user to answer `yes`/`no`/fingerprint; it is never auto-accepted.
 - Provides both a TUI and CLI subcommands that skip the TUI entirely.
 - Settings live separately in `~/.config/betterSSH/settings.json`, so the SSH config stays clean.
@@ -51,10 +52,9 @@ It does **not** implement the SSH protocol, call `sshpass`, or provide brute-for
 | Dependency | Required for | Notes |
 |---|---|---|
 | Go 1.22+ | Building | Compiles to a single binary |
-| OpenSSH client | Required | Uses the system `ssh`; AskPass autofill needs OpenSSH 8.4+ |
+| OpenSSH client | Required | Connections use `ssh`. Key setup also requires `ssh-keygen`. |
 | sshfs | Mounting | Install sshfs on Linux; macFUSE + sshfs on macOS |
 | FUSE | Mounting | Linux needs `/dev/fuse` and `fusermount`/`fusermount3`; macOS needs macFUSE |
-| OS keyring | Saving passwords | Linux Secret Service (GNOME Keyring/KWallet, etc.); macOS Keychain; Windows Credential Manager |
 
 Linux install examples:
 
@@ -82,6 +82,14 @@ After installing macFUSE you usually need to reboot and allow the extension unde
 
 ## Installation
 
+### Download a prebuilt binary
+
+Download the archive for your system and `SHA256SUMS` from the [v0.3.0 release](https://github.com/Xiong-SJ/betterSSH/releases/tag/v0.3.0). Choose `.tar.gz` for Linux and macOS (`darwin`) or `.zip` for Windows. Select `amd64` for 64-bit Intel and AMD processors or `arm64` for Apple Silicon and other ARM64 devices.
+
+Extract the archive and run `./betterSSH version` (`.\betterSSH.exe version` in PowerShell). It should print `betterSSH v0.3.0`. Prebuilt binaries do not require Go.
+
+### Build from source
+
 ```bash
 git clone https://github.com/Xiong-SJ/betterSSH.git
 cd betterSSH
@@ -104,15 +112,16 @@ go build -o betterSSH ./cmd/betterSSH
 
 ### Testing on Windows
 
-Install Go 1.22+ and the Windows OpenSSH client, then open PowerShell in the project root. These commands build betterSSH, list hosts from `%USERPROFILE%\.ssh\config`, and connect directly using the system `ssh.exe`. Replace `prod` with an existing Host alias.
+Install the Windows OpenSSH client and open PowerShell in the extracted directory. These commands list hosts from `%USERPROFILE%\.ssh\config` and connect directly using the system `ssh.exe`. Replace `prod` with an existing Host alias.
 
 ```powershell
-go build -o betterSSH.exe ./cmd/betterSSH
 .\betterSSH.exe list
+# Run the next command only if you need a new key
+.\betterSSH.exe setup-key prod
 .\betterSSH.exe connect prod --no-mount
 ```
 
-Windows mount path validation passed under Wine, including checks that reject drive roots and UNC share roots. Automatic mounting, mount detection, and unmounting are unavailable on Windows. Interactive connections, configuration writes, and Credential Manager integration remain unverified on native Windows.
+Windows clients can set up public keys on POSIX servers. Interactive setup remains unverified on native Windows. Automatic mounting, mount detection, and unmounting are unavailable on Windows.
 
 ## Quick start
 
@@ -124,13 +133,14 @@ betterSSH
 betterSSH tui
 ```
 
-The TUI reads `~/.ssh/config` on startup. Press `/` to search, `Enter` for the default action, `m` to force mount-and-connect.
+The TUI reads `~/.ssh/config` on startup. Press `/` to search, `Enter` for the default action, `c` to connect directly, `m` to force mount-and-connect, and `?` for all shortcuts.
 
 ### Common CLI commands
 
 ```bash
 betterSSH list
 betterSSH show prod
+betterSSH setup-key prod
 betterSSH connect prod
 betterSSH mount prod
 betterSSH unmount prod --yes
@@ -141,13 +151,14 @@ betterSSH unmount prod --yes
 | Command | Purpose |
 |---|---|
 | `betterSSH list` / `ls` | List hosts |
-| `betterSSH show <alias>` / `get` | Show resolved fields, mount point, remote path, mount state, and keyring key |
+| `betterSSH show <alias>` / `get` | Show resolved fields, mount point, remote path and mount state |
+| `betterSSH setup-key <alias> [--yes]` | Install a public key and verify login |
 | `betterSSH connect <alias>` / `ssh` | Launch native SSH; the default action comes from `default_action` in settings |
 | `betterSSH mount <alias>` | Run only the sshfs mount and exit, leaving it mounted |
 | `betterSSH unmount <alias>` / `umount` | Unmount; requires confirmation unless `--yes` |
 | `betterSSH add <alias> [flags]` | Add a host |
 | `betterSSH edit <alias> [flags]` | Modify common fields while preserving comments and unknown fields; requires confirmation unless `--yes` |
-| `betterSSH remove <alias>` / `rm` / `delete` | Delete a host and its keyring password; requires confirmation unless `--yes` |
+| `betterSSH remove <alias>` / `rm` / `delete` | Delete a local host entry after confirmation or with `--yes` |
 
 ### CLI examples
 
@@ -196,8 +207,7 @@ CLI behavior notes:
 - `mount` never unmounts on exit; it prints the full mount path.
 - `--mountpoint` / `--remote` are per-run overrides and are not written to settings. Pass the same `--mountpoint` when unmounting a custom mount point later.
 - `edit` / `remove` / `unmount` require typing `y` unless `--yes` is passed (useful in CI/scripts).
-- `remove` deletes the host and then its keyring password. If password deletion fails, the host stays deleted and the key plus error are reported.
-- Passwords are never accepted as CLI arguments. CLI `connect` / `mount` reuse a password from the OS keyring and autofill it via AskPass; saving passwords still happens in the TUI via `p` or the edit form.
+- `setup-key --yes` skips only the installation confirmation. OpenSSH still handles host verification, initial authentication, and key passphrases.
 - CLI operations also honor `config.bak` backups and external-modification detection.
 - After `add` / `edit` writes the file, `ssh -G -F <config> <alias>` performs a parse-only, no-connect syntax check. If it fails, the config remains written; the command prints a warning with the backup path and keeps its exit code.
 - The `ssh` process started by `connect` inherits `term` from settings (default `xterm-256color`), replacing the caller's existing `TERM`.
@@ -206,27 +216,30 @@ CLI behavior notes:
 
 | Key | Action |
 |---|---|
-| `Enter` | Run the "default action" (connect by default; can be changed to mount-and-connect) |
+| `Enter` | Run the "default action" (connect by default; can be changed to mount-and-connect); opens a new host form when the list is empty |
+| `c` | Connect directly to the selected host (no mount) |
 | `m` / `M` | **Mount and connect** (forced action) |
 | `e` | Edit the selected host (overwriting an existing host requires confirmation) |
-| `n` | Create a host |
-| `d` | Delete the host and its keyring password (confirmation) |
-| `u` | Unmount the selected host's mount point (confirmation) |
+| `a` / `n` | Create a host |
+| `d` | Delete the host entry (requires explicit `y` confirmation) |
+| `u` | Unmount the selected host's mount point (requires explicit `y` confirmation) |
 | `s` | Settings (mount, connection actions, default `TERM`) |
-| `p` | Save a password to the OS keyring (input + write confirmation) |
-| `x` | Delete the saved password (confirmation) |
+| `p` | Set up key login after verifying the target and pressing `y` |
 | `/` | Fuzzy search; `Esc` clears, `Enter` keeps the filter |
 | `r` | Reload config and settings from disk |
 | `?` | Help, dependency checks, security notes |
 | After SSH exits | `Enter`/`k` keep the mount, `u` unmount and release, `Esc` leave as is |
+| Mount point exists | `Enter`/`c` reuse the existing mount and connect, `u` unmount and remount |
 | `q` / `Ctrl+C` | Quit |
+
+> Key setup, host deletion and unmounting require an explicit `y`; `Enter` does not confirm them. Normal saves confirm with `Enter` or `y`; `Esc`/`n` cancels. The main screen footer shows the common keys; press `?` for the full list.
 
 While editing a host, the **extra options** row in the form opens a multi-line editor with `Enter`: one `Key Value` directive per line; text after `#` is treated as an inline comment. `Ctrl+S` applies and returns to the form, `Esc` discards this extra-options edit. After saving, the OpenSSH validation result is shown; on failure a dialog appears, but the written file and `config.bak` are kept. Close the dialog and press `e` to fix it.
 
 Many terminals cannot distinguish `Ctrl+M` from `Enter` (both are CR), so use the unambiguous `m` for forced mount. The `Enter` behavior is configurable:
 
-- `connect`: only start `ssh <alias>`.
-- `mount-connect`: sshfs mount first, then start `ssh <alias>`.
+- `connect`: only start `ssh -o PreferredAuthentications=publickey -- <alias>`.
+- `mount-connect`: sshfs mount first, then start `ssh -o PreferredAuthentications=publickey -- <alias>`.
 
 ## Mount and connection flow
 
@@ -241,10 +254,10 @@ Many terminals cannot distinguish `Ctrl+M` from `Enter` (both are CR), so use th
    ```text
    sshfs alice@example.com:/ ~/sshfs/example \
      -p 22 -o IdentityFile=~/.ssh/id_ed25519 \
-     -o reconnect -o ServerAliveInterval=15
+     -o PreferredAuthentications=publickey -o reconnect -o ServerAliveInterval=15
    ```
 
-6. After a successful mount, run native `ssh <alias>` and hand the terminal over to OpenSSH completely; the process environment includes `term` from settings (default `xterm-256color`).
+6. After a successful mount, run native `ssh -o PreferredAuthentications=publickey -- <alias>` and hand the terminal over to OpenSSH completely; the process environment includes `term` from settings (default `xterm-256color`).
 7. When the SSH session exits:
    - The TUI asks whether to keep or unmount by default;
    - The CLI keeps the mount and prints the unmount command by default, or unmounts automatically with `--unmount-after` / `auto_unmount=true`.
@@ -283,60 +296,27 @@ Path: `~/.config/betterSSH/settings.json` (honors `XDG_CONFIG_HOME`), mode `0600
 - `auto_unmount`: skip the prompt after an SSH session and unmount automatically. Off by default.
 - `strict_mount`: forbid connecting after a mount failure. Off by default.
 
-## Passwords and AskPass
+## Set up key login
 
-### Storage
+Press `c` for routine connections. **Each confirmed `p` action or `betterSSH setup-key prod` invocation generates a fresh key pair.** Check the remote account and press `y` to continue.
 
-- service: `betterSSH`
-- key: `<user>@<hostname>:<port>`, e.g. `alice@example.com:22`
-- implementation: `github.com/zalando/go-keyring`
-- Plaintext passwords are never stored in config, SQLite, JSON, logs, argv, or environment variables.
+1. `ssh-keygen` creates an Ed25519 key pair in a new `~/.ssh/betterSSH-<random number>/` directory. The private key uses the resolved `HostName`, for example `db.example.com`, and the public key is `db.example.com.pub`. If `HostName` is absent, the alias is used. IPv6 `:` and `%` characters become `_`. Choose a passphrase when prompted.
+2. Verify the host fingerprint and authenticate through OpenSSH. The server may ask for your account password during setup. Only the public key goes to the server. The private key stays on your machine.
+3. The remote account needs a POSIX shell, `awk`, and a writable home directory. Setup appends the public key to `~/.ssh/authorized_keys` and sets the directory and file modes to `700` and `600`. Old private keys and grants remain intact. If you want to retire a key, revoke it separately after confirming the new key works.
+4. After verification, setup backs up `~/.ssh/config`, updates the first `IdentityFile` in the selected Host block or adds one, and refreshes the list. This applies to all aliases in that block. Failed verification leaves the config unchanged and retains the generated key and any installed public key.
 
-Where to save:
-
-- In the edit-host form, press `Ctrl+S` to enable "save password", then enter it and save;
-- On the main screen, press `p` to save a password for the selected host;
-- On the main screen, press `x` to delete a saved password.
-
-> The tool does not intercept password prompts in a native `ssh` session started for the first time; host-key confirmations still appear. Save the password through the entry points above before the first connection.
-
-### AskPass mechanism
-
-At connect time, if the keyring holds a password and `ssh -V` reports OpenSSH >= 8.4:
-
-```text
-SSH_ASKPASS=<absolute path to the current betterSSH executable>
-SSH_ASKPASS_REQUIRE=force
-SSH_ENHANCED_ASKPASS=1
-SSH_ENHANCED_ASKPASS_KEY=alice@example.com:22
-```
-
-The environment contains only the keyring key, never the password. When OpenSSH needs a password it calls:
-
-```bash
-betterSSH askpass "alice@example.com's password:"
-```
-
-The hidden AskPass mode handles two cases:
-
-- Ordinary password prompt: read the password from the OS keyring and write it only to stdout.
-- Host-key/confirmation prompt (`SSH_ASKPASS_PROMPT=confirm`, or prompt text containing `Are you sure you want to continue connecting`, `(yes/no`, etc.): **every time** it appears, show OpenSSH's original prompt on the controlling terminal `/dev/tty`, read the user's `yes`/`no`/fingerprint, and write only that answer to stdout. Without a usable controlling terminal it fails outright; it never auto-answers `yes`.
-
-Error messages contain only a generic failure reason, never the password. Prompt text is used solely to distinguish confirmations from password prompts and is never treated as a password source.
-
-If OpenSSH is older than 8.4, AskPass is unavailable, or keyring reads fail, the program strips the AskPass environment variables, falls back to terminal input, and reports this in the UI/CLI.
+Normal connections and mounts use public-key authentication only. Encrypted keys may prompt for a passphrase. You can use `ssh-agent` to manage them. Removing a host leaves local keys and remote grants intact. The app no longer accesses passwords saved by older versions. To remove those records, use your system credential manager to delete the corresponding `betterSSH` entries.
 
 ## Security design
 
 - No `sshpass`.
 - Passwords never appear in command-line arguments, environment variables, config files, logs, or error messages.
-- Passwords are written only to the OS keyring; AskPass writes the password to stdout, as required by the OpenSSH protocol.
-- Host-key confirmations are never auto-accepted; every confirmation prompt is shown on `/dev/tty` for the user to answer.
+- OpenSSH handles host key verification. betterSSH never answers confirmation prompts automatically.
 - When a host key has changed, OpenSSH rejects the connection outright and usually does not offer a `yes/no` prompt; betterSSH never auto-accepts changes or rewrites `known_hosts`, so the user must resolve it manually.
 - If a config already exists, it is backed up to `config.bak` (mode `0600`) before writing.
 - Writes use a temp file + atomic `rename`; a failed write does not damage the original file.
 - Disk contents are compared before saving; if another program modified the file, `ErrModified` is returned and the overwrite is refused.
-- Deleting a host (along with its keyring password), overwriting a host, unmounting, deleting a password, and saving settings all require confirmation.
+- Key setup, deleting a host and unmounting require explicit confirmation.
 - Mount points cannot be filesystem roots, the user's home directory, or any of its ancestors.
 - SSH and sshfs are invoked directly via `os/exec` with argv, never through a shell, preventing injection.
 - Child exit codes, `Ctrl+C`, and terminal resizes are handled.
@@ -348,18 +328,17 @@ If OpenSSH is older than 8.4, AskPass is unavailable, or keyring reads fail, the
 
 ```text
 cmd/betterSSH/
-  main.go              Entry point, command dispatch, AskPass
+  main.go              Entry point and command dispatch
   cli.go               CLI subcommands
 internal/config        Block parsing, effective-value resolution, non-destructive write-back, backups
-internal/keyring       Keyring wrapper and key generation
 internal/settings      Tool settings read/write and validation
-internal/ssh           ssh/sshfs command construction, AskPass, version probing
+internal/ssh           ssh/sshfs command construction, key setup and verification
 internal/mount         Mount-point safety, mount state, Linux/macOS unmount
 internal/tui           Bubble Tea model, forms, views, message flow
 internal/version       Version injection
 ```
 
-External commands are injected through interfaces such as `mount.Runner`; `internal/ssh` command construction and AskPass logic are independently testable.
+External commands use interfaces such as `mount.Runner`. Key setup tests use isolated temporary directories.
 
 ## Development and testing
 
@@ -374,12 +353,11 @@ make check     # full check
 Test coverage includes:
 
 - config parsing, comment/unknown-field preservation, CRLF, backups, external-modification rejection, wildcard/default resolution.
-- keyring key generation.
-- ssh/sshfs arguments, IPv6, AskPass environment, AskPass password vs. host-key confirmation split, version parsing, `TERM` injection, and `ssh -G` validation.
+- Public-key authentication, repeated installation and failure handling, IPv6, `TERM` injection, and `ssh -G` validation.
 - extra-options parsing, validation, preserving write-back, the TUI editor, and CLI `--option`.
 - settings defaults, persistence, `TERM` validation/fallback, mount-point computation.
 - mount table parsing, safety checks, Linux unmount fallback.
-- TUI list filtering, delete confirmation, edit-overwrite confirmation, password saving, search, and post-SSH keep/unmount branches.
+- TUI list filtering, delete confirmation, edit-overwrite confirmation, key setup, search, and post-SSH keep/unmount branches.
 - CLI argument parsing, add/edit/remove, show, unmounted state, `--yes` confirmation, and exit codes for each subcommand.
 
 ## Known limitations
@@ -392,12 +370,7 @@ Test coverage includes:
 - `ssh -G` evaluates `Match` per OpenSSH semantics; if the config contains `Match exec`, that command runs during validation (the same as normal SSH config reading).
 - `config.bak` is overwritten with the most recent pre-write backup each time; no history is kept.
 - If the config is a symlink, the symlink target is written; the backup is created next to the link path (`<link path>.bak`).
-- Password keys are based on User + HostName + Port. Changing any of these does not migrate old keyring entries; press `x` to delete the old one and `p` to save a new one.
-- Deleting a host automatically deletes the password for the currently resolved `User + HostName + Port`; if those were changed earlier, old keyring entries are not migrated or deleted automatically.
-- Password autofill is unavailable on OpenSSH < 8.4 and falls back to terminal input.
 - sshfs mounting depends on the remote SFTP subsystem and permissions; a successful mount of `/` does not mean everything is readable. If permissions are insufficient, use `~` or set a directory via `remote_paths`.
-- Headless Linux without Secret Service may have no usable keyring; saving passwords then fails, but plain SSH still works.
-- On Windows, AskPass cannot prompt for host key confirmation. For the first connection, run `ssh prod` in PowerShell with your actual alias and verify the fingerprint before accepting the key.
 - Terminals usually cannot distinguish `Ctrl+M` from `Enter`; use `m` for forced mount.
 
 ## Contributing
